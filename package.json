@@ -20,7 +20,7 @@
     "sharp": "^0.34.5"
   },
   "engines": {
-    "node": "20.x"
+    "node": "22.x"
   },
   "devDependencies": {
     "@playwright/test": "^1.59.1",
