@@ -1,0 +1,17 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --brand: #29b672;
+  --brand-hover: #34c47e;
+  --brand-light: #e8f5ee;
+  --brand-subtle: #f0faf4;
+  --brand-dark: #1e8a55;
+}
+
+body {
+  font-family: 'Inter', system-ui, -apple-system, sans-serif;
+}

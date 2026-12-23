@@ -1,0 +1,1293 @@
+import { NextRequest, NextResponse } from 'next/server'
+import type { MessengerWebhookBody, MessengerEvent, QuickReply } from '@/lib/messenger'
+import {
+  sendText,
+  sendTextWithQuickReplies,
+  sendTypingIndicator,
+  TEMPLATES,
+} from '@/lib/messenger'
+import {
+  extractBookingIntentFromHistory,
+  chat,
+  MESSENGER_SYSTEM_PROMPT,
+  type ChatMessage,
+  type BookingIntent,
+} from '@/lib/claude'
+
+export const dynamic = 'force-dynamic'
+import { supabaseAdmin } from '@/lib/supabase'
+import type { InsertMessageLog } from '@/types/database'
+import {
+  getOrCreateCustomer,
+  getDateContext,
+  effectiveServicePrice,
+  violates48HrRule,
+  countAvailableWorkers,
+  findMatchingService,
+  findActivePackage,
+  calculatePrice,
+  createBooking,
+  fetchPricingData,
+  SHIFT_TIMES,
+  type PendingPayload,
+} from '@/lib/booking-engine'
+
+const VERIFY_TOKEN = process.env.MESSENGER_VERIFY_TOKEN!
+const DEFAULT_BRANCH = 'yangon' as const
+const HISTORY_WINDOW = 10
+
+// ── GET — webhook verification ───────────────────────────────────────────────
+
+export async function GET(req: NextRequest) {
+  const { searchParams } = req.nextUrl
+  const mode = searchParams.get('hub.mode')
+  const token = searchParams.get('hub.verify_token')
+  const challenge = searchParams.get('hub.challenge')
+
+  if (mode === 'subscribe' && token === VERIFY_TOKEN) {
+    console.log('[Messenger] Webhook verified')
+    return new NextResponse(challenge, { status: 200 })
+  }
+
+  return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
+}
+
+// ── POST — receive messages ──────────────────────────────────────────────────
+
+export async function POST(req: NextRequest) {
+  const body: MessengerWebhookBody = await req.json()
+
+  if (body.object !== 'page') {
+    return NextResponse.json({ error: 'Not a page event' }, { status: 404 })
+  }
+
+  const events = body.entry.flatMap((e) => e.messaging)
+
+  try {
+    await Promise.all(events.map(handleEvent))
+  } catch (err) {
+    console.error('[Messenger] Unhandled event error:', err)
+  }
+
+  return NextResponse.json({ status: 'ok' })
+}
+
+// ── Reply result type ─────────────────────────────────────────────────────────
+
+interface ReplyResult {
+  text: string
+  quickReplies?: QuickReply[]
+  relatedBookingId?: string
+}
+
+async function getOrCreateServiceRequest(psid: string, recipientId: string) {
+  const { data: existing } = await supabaseAdmin
+    .from('service_requests')
+    .select('*')
+    .eq('source_channel', 'messenger')
+    .eq('reply_channel_user_id', psid)
+    .not('conversation_state', 'in', '(completed,cancelled,handed_off,closed)')
+    .order('created_at', { ascending: false })
+    .limit(1)
+    .maybeSingle()
+
+  if (existing) return existing
+
+  const { data: created, error } = await supabaseAdmin
+    .from('service_requests')
+    .insert({
+      source: 'messenger',
+      source_channel: 'messenger',
+      reply_channel: 'messenger',
+      reply_channel_user_id: psid,
+      status: 'new',
+      conversation_state: 'new',
+      collected_fields_json: {},
+      ai_reply_count: 0,
+      is_bot_paused: false,
+      reply_window_expires_at: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+    })
+    .select('*')
+    .single()
+
+  if (error) {
+    console.error('[Messenger] Failed to create service_request:', error.message)
+    return null
+  }
+
+  return created
+}
+
+function buildServiceQuickReplies(teamSize = 1): QuickReply[] {
+  const mkTitle = (label: string, basePrice: number) =>
+    `${label} ${(basePrice * teamSize).toLocaleString('en-US')}`
+
+  return [
+    { content_type: 'text', title: mkTitle('3hr Std', 45000), payload: 'SELECT_SERVICE|3hr standard' },
+    { content_type: 'text', title: mkTitle('3hr VIP', 65000), payload: 'SELECT_SERVICE|3hr vip' },
+    { content_type: 'text', title: mkTitle('8hr Std', 100000), payload: 'SELECT_SERVICE|8hr standard' },
+    { content_type: 'text', title: mkTitle('8hr VIP', 140000), payload: 'SELECT_SERVICE|8hr vip' },
+  ]
+}
+
+type MessengerAddonType = 'tools' | 'chemicals' | 'pro_kit'
+
+/** Resolve add-on row by catalog type (name ILIKE). No hardcoded UUIDs. */
+async function resolveAddonByType(
+  type: MessengerAddonType
+): Promise<{ id: string; price: number } | null> {
+  const pattern =
+    type === 'pro_kit'
+      ? '%Full Pro-Kit%'
+      : type === 'chemicals'
+        ? '%Chemicals Kit%'
+        : '%Tools Kit%'
+  const { data, error } = await supabaseAdmin
+    .from('addons')
+    .select('id, price')
+    .ilike('name', pattern)
+    .limit(1)
+    .maybeSingle()
+  if (error) {
+    console.warn('[Messenger] resolveAddonByType', type, error.message)
+    return null
+  }
+  if (!data?.id) {
+    console.warn('[Messenger] resolveAddonByType: no addon row for type', type)
+    return null
+  }
+  return { id: data.id, price: Number(data.price ?? 0) }
+}
+
+function parseAddonPayload(payload: string): { addon_type: MessengerAddonType; addon_qty: number } | null {
+  const qtyMap: Record<string, { type: MessengerAddonType; qty: number }> = {
+    ADDON_TOOLS: { type: 'tools', qty: 1 },
+    ADDON_TOOLS_1: { type: 'tools', qty: 1 },
+    ADDON_TOOLS_2: { type: 'tools', qty: 2 },
+    ADDON_CHEM: { type: 'chemicals', qty: 1 },
+    ADDON_CHEM_1: { type: 'chemicals', qty: 1 },
+    ADDON_CHEM_2: { type: 'chemicals', qty: 2 },
+    ADDON_PRO: { type: 'pro_kit', qty: 1 },
+    ADDON_PRO_1: { type: 'pro_kit', qty: 1 },
+    ADDON_PRO_2: { type: 'pro_kit', qty: 2 },
+  }
+  const row = qtyMap[payload]
+  if (!row) return null
+  return { addon_type: row.type, addon_qty: row.qty }
+}
+
+function getNextSaturdayIso(): string {
+  const d = new Date()
+  const day = d.getDay()
+  const delta = day === 6 ? 0 : (6 - day)
+  d.setDate(d.getDate() + delta)
+  return d.toISOString().split('T')[0]
+}
+
+function buildConfirmCardText(input: {
+  name: string
+  service: string
+  teamSize: number
+  date: string
+  shift: string
+  township: string
+  busStop: string
+  address: string
+  servicePrice: number
+  total: number
+  packageLabel?: string
+  showPaymentInfo: boolean
+}): string {
+  const lines = [
+    'Booking အတည်ပြုရန်',
+    '',
+    `👤 ${input.name}`,
+    `📋 ${input.service} x ${input.teamSize} ယောက်`,
+    `📅 ${input.date} | ${input.shift}`,
+    `📍 လိပ်စာ: ${input.address}, ${input.township}, ${input.busStop}`,
+    '───────────',
+    'ပစ္စည်း ငှါးမယ်လား?',
+    '───────────',
+    `💰 Service: ${input.servicePrice.toLocaleString('en-US')} ks`,
+  ]
+  if (input.packageLabel) lines.push(`📦 ${input.packageLabel}`)
+  lines.push(`စုစုပေါင်း: ${input.total.toLocaleString('en-US')} ks`, '───────────')
+  if (input.showPaymentInfo) {
+    lines.push(
+      'ငွေချေရန်:',
+      '📱 MMQR: MyanAnts Ygn (အသုံးအများဆုံး - Pay အားလုံးရ)',
+      '🏦 KBZ Bank: 23151123900067901',
+      '🏦 CB Bank: 0050600900026328',
+      '🏦 AYA Bank: 40037925406',
+      '',
+      'ကြိုတင်ငွေချေမှ ဝန်ဆောင်မှု ရရှိမှာ ဖြစ်ပါတယ်'
+    )
+  }
+  return lines.join('\n')
+}
+
+// ── Main event dispatcher ─────────────────────────────────────────────────────
+
+async function handleEvent(event: MessengerEvent): Promise<void> {
+  try {
+  const psid = event.sender.id
+
+  if (!event.message && !event.postback) return
+
+  const PAGE_ID = process.env.MESSENGER_PAGE_ID
+  if (PAGE_ID && psid === PAGE_ID) return
+
+  const incomingText = event.message?.text ?? event.postback?.payload ?? ''
+  const quickReplyPayload = event.message?.quick_reply?.payload
+
+  const hasAttachments = event.message?.attachments?.length && !event.message?.text && !quickReplyPayload
+  if (hasAttachments) {
+    await sendText(psid, 'ဆောရီပါ — ဓာတ်ပုံ/အသံ/ဗီဒီယို များကို ကျွန်မ ဖတ်မရပါဘူးရှင်။ စာနဲ့ ပြောပြပေးပါနော်။')
+    await logMessage({
+      channel: 'messenger',
+      direction: 'inbound',
+      sender_id: psid,
+      recipient_id: event.recipient.id,
+      message_text: '[media attachment — skipped]',
+      message_type: 'attachment',
+      related_booking_id: null,
+    })
+    return
+  }
+
+  const mid = event.message?.mid
+  if (mid) {
+    const { data: existing } = await supabaseAdmin
+      .from('external_messages')
+      .select('id')
+      .eq('channel', 'messenger')
+      .eq('external_message_id', mid)
+      .maybeSingle()
+
+    if (existing) {
+      console.log(`[Messenger] Duplicate mid ${mid} — skipping`)
+      return
+    }
+
+    await supabaseAdmin
+      .from('external_messages')
+      .insert({
+        channel: 'messenger',
+        external_message_id: mid,
+        sender_handle: psid,
+        text_body: incomingText || null,
+        received_at: new Date(event.timestamp).toISOString(),
+        direction: 'inbound',
+        message_type: quickReplyPayload ? 'quick_reply' : 'text',
+      })
+  }
+
+  await logMessage({
+    channel: 'messenger',
+    direction: 'inbound',
+    sender_id: psid,
+    recipient_id: event.recipient.id,
+    message_text: incomingText || quickReplyPayload || null,
+    message_type: quickReplyPayload ? 'quick_reply' : 'text',
+    related_booking_id: null,
+  })
+
+  const serviceRequest = await getOrCreateServiceRequest(psid, event.recipient.id)
+
+  if (serviceRequest?.is_bot_paused) {
+    console.log(`[Messenger] Bot paused for ${psid} — skipping`)
+    return
+  }
+
+  // First interaction greeting (PSID-based)
+  if (serviceRequest?.conversation_state === 'new') {
+    let greetingText = 'မင်္ဂလာပါ! မြန်အံ့ Home Service မှ ကြိုဆိုပါတယ်!'
+    const customerId = serviceRequest?.customer_id as string | undefined
+
+    if (customerId) {
+      const { data: customerRow } = await supabaseAdmin
+        .from('customers')
+        .select('name')
+        .eq('id', customerId)
+        .maybeSingle()
+
+      const customerName = customerRow?.name?.trim()
+      if (customerName) {
+        greetingText = `${customerName} ပြန်ကြိုဆိုပါတယ်!`
+      }
+
+      const { data: activeServices } = await supabaseAdmin
+        .from('services')
+        .select('id')
+        .eq('is_active', true)
+        .limit(8)
+
+      let packageNote = ''
+      for (const svc of activeServices ?? []) {
+        const pkg = await findActivePackage(customerId, svc?.id)
+        if (pkg) {
+          packageNote = ` Package ${pkg.remaining_sessions}/${pkg.total_sessions} ကျန်ပါတယ်`
+          break
+        }
+      }
+      if (packageNote) greetingText += packageNote
+    }
+
+    const quickReplies: QuickReply[] = [
+      { content_type: 'text' as const, title: 'အချိန်ပိုင်းသန့်ရှင်းရေး', payload: 'INTENT_CLEANING' },
+      { content_type: 'text' as const, title: 'တခြားဝန်ဆောင်မှု', payload: 'INTENT_OTHER_SERVICE' },
+      { content_type: 'text' as const, title: 'မေးမြန်းရန်', payload: 'INTENT_INQUIRY' },
+      { content_type: 'text' as const, title: 'Booking စစ်ရန်', payload: 'INTENT_STATUS' },
+    ]
+    await sendTextWithQuickReplies(psid, greetingText, quickReplies)
+    await logMessage({
+      channel: 'messenger',
+      direction: 'outbound',
+      sender_id: event.recipient.id,
+      recipient_id: psid,
+      message_text: greetingText,
+      message_type: 'quick_reply',
+      related_booking_id: null,
+    })
+
+    await supabaseAdmin
+      .from('service_requests')
+      .update({
+        conversation_state: 'collecting',
+        ai_reply_count: (serviceRequest?.ai_reply_count ?? 0) + 1,
+        last_ai_reply_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', serviceRequest.id)
+    return
+  }
+
+  if ((serviceRequest?.ai_reply_count ?? 0) >= 20) {
+    await supabaseAdmin
+      .from('service_requests')
+      .update({
+        is_bot_paused: true,
+        conversation_state: 'handed_off',
+        handoff_reason: 'max_turns',
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', serviceRequest.id)
+
+    await sendText(psid, TEMPLATES.humanHandoff)
+    await logMessage({
+      channel: 'messenger',
+      direction: 'outbound',
+      sender_id: event.recipient.id,
+      recipient_id: psid,
+      message_text: TEMPLATES.humanHandoff,
+      message_type: 'text',
+      related_booking_id: null,
+    })
+    console.log(`[Messenger] Max turns reached for ${psid} — auto-handoff`)
+    return
+  }
+
+  await sendTypingIndicator(psid, 'typing_on')
+
+  let reply: ReplyResult = { text: TEMPLATES.humanHandoff }
+
+  try {
+    if (quickReplyPayload) {
+      reply = await handleQuickReplyPayload(psid, quickReplyPayload)
+    } else if (incomingText.trim()) {
+      const history = await loadConversationHistory(psid)
+      reply = await handleFreeText(psid, incomingText.trim(), history, serviceRequest)
+    }
+  } catch (err) {
+    console.error('[Messenger] Error in handleEvent:', err)
+    try {
+      await supabaseAdmin.from('webhook_error_log').insert({
+        error_message: err instanceof Error ? err.message : String(err),
+        error_stack: err instanceof Error ? err.stack : null,
+        event_data: { psid, incomingText, quickReplyPayload },
+      })
+    } catch {
+      /* ignore log insert failures */
+    }
+    reply = { text: TEMPLATES.humanHandoff }
+  }
+
+  try {
+    if (reply.quickReplies?.length) {
+      await sendTextWithQuickReplies(psid, reply.text, reply.quickReplies)
+    } else {
+      await sendText(psid, reply.text)
+    }
+
+    if (serviceRequest?.id) {
+      const updates: Record<string, unknown> = {
+        ai_reply_count: (serviceRequest.ai_reply_count ?? 0) + 1,
+        last_ai_reply_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      }
+
+      if (reply.relatedBookingId) {
+        updates.conversation_state = 'completed'
+        updates.status = 'completed'
+        updates.booking_id = reply.relatedBookingId
+      } else if (reply.text === TEMPLATES.humanHandoff || reply.text === TEMPLATES.complaintAck) {
+        updates.conversation_state = 'handed_off'
+        updates.is_bot_paused = true
+        updates.handoff_reason = 'complaint_or_handoff'
+      } else {
+        updates.conversation_state = 'collecting'
+      }
+
+      await supabaseAdmin
+        .from('service_requests')
+        .update(updates)
+        .eq('id', serviceRequest.id)
+    }
+  } catch (err) {
+    console.error('[Messenger] Failed to send reply:', err)
+  }
+
+  await logMessage({
+    channel: 'messenger',
+    direction: 'outbound',
+    sender_id: event.recipient.id,
+    recipient_id: psid,
+    message_text: reply.text,
+    message_type: reply.quickReplies?.length ? 'quick_reply' : 'text',
+    related_booking_id: reply.relatedBookingId ?? null,
+  })
+
+  await sendTypingIndicator(psid, 'typing_off')
+  } catch (outerErr) {
+    try {
+      await supabaseAdmin.from('webhook_error_log').insert({
+        error_message: outerErr instanceof Error ? outerErr.message : String(outerErr),
+        error_stack: outerErr instanceof Error ? outerErr.stack : null,
+        event_data: JSON.stringify(event).slice(0, 1000),
+      })
+    } catch {
+      /* ignore log insert failures */
+    }
+  }
+}
+
+// ── Quick-reply payload router ────────────────────────────────────────────────
+
+async function handleQuickReplyPayload(
+  psid: string,
+  payload: string
+): Promise<ReplyResult> {
+
+  if (payload === 'INTENT_CLEANING') {
+    return {
+      text: 'ဘယ်ဝန်ဆောင်မှု လိုချင်ပါသလဲ?',
+      quickReplies: [
+        ...buildServiceQuickReplies(1),
+        { content_type: 'text' as const, title: '2 ယောက်နဲ့အထက်', payload: 'TEAM_MULTI' },
+      ],
+    }
+  }
+
+  if (payload === 'INTENT_OTHER_SERVICE') {
+    return {
+      text:
+        'Deep Cleaning / Renovation / Home Repair ဝန်ဆောင်မှုအတွက် Survey ဆင်းကြည့်ပြီးမှ quotation ပေးပါမယ်ရှင်။\n' +
+        'Survey fee 30,000 ks ဖြစ်ပါတယ်။\n' +
+        'Survey ချိန်းချင်ရင် ပြောပြပေးပါရှင်',
+    }
+  }
+
+  if (payload === 'INTENT_INQUIRY') {
+    return handleInquiryIntent()
+  }
+
+  if (payload === 'INTENT_STATUS') {
+    const history = await loadConversationHistory(psid)
+    return handleFreeText(psid, 'booking စစ်ချင်တယ်', history)
+  }
+
+  if (payload === 'CANCEL_BOOKING') {
+    const serviceRequest = await getOrCreateServiceRequest(psid, '')
+    if (serviceRequest?.id) {
+      await supabaseAdmin
+        .from('service_requests')
+        .update({
+          conversation_state: 'new',
+          status: 'new',
+          collected_fields_json: {},
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', serviceRequest.id)
+    }
+    return { text: 'Booking ပယ်ဖျက်ပြီးပါပြီ' }
+  }
+
+  if (payload.startsWith('SELECT_SHIFT|')) {
+    return handleShiftSelection(psid, payload)
+  }
+
+  if (payload.startsWith('SELECT_SERVICE|')) {
+    const serviceHint = payload.replace('SELECT_SERVICE|', '')
+    const serviceRequest = await getOrCreateServiceRequest(psid, '')
+    const collected = (serviceRequest?.collected_fields_json ?? {}) as Record<string, unknown>
+    const storedTeamSize =
+      typeof collected?.team_size === 'number' ? Number(collected?.team_size) : undefined
+    const history = await loadConversationHistory(psid)
+    const syntheticIntent: BookingIntent = {
+      intent: 'booking',
+      service_type: serviceHint,
+      team_size: storedTeamSize,
+    }
+    if (serviceRequest?.id) {
+      await supabaseAdmin
+        .from('service_requests')
+        .update({
+          collected_fields_json: {
+            ...collected,
+            service_type: serviceHint,
+            team_size: storedTeamSize ?? 1,
+          },
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', serviceRequest.id)
+    }
+    return handleBookingIntent(psid, syntheticIntent, history)
+  }
+
+  if (payload === 'DATE_OK') {
+    const serviceRequest = await getOrCreateServiceRequest(psid, '')
+    const existingFields = (serviceRequest?.collected_fields_json ?? {}) as Record<string, unknown>
+    const mergedFields = { ...existingFields, date_confirmed: true }
+    if (serviceRequest?.id) {
+      await supabaseAdmin
+        .from('service_requests')
+        .update({ collected_fields_json: mergedFields, updated_at: new Date().toISOString() })
+        .eq('id', serviceRequest.id)
+    }
+    const history = await loadConversationHistory(psid)
+    return handleBookingIntent(psid, {
+      intent: 'booking',
+      service_type: typeof existingFields?.service_type === 'string' ? String(existingFields?.service_type) : undefined,
+      date: typeof existingFields?.date === 'string' ? String(existingFields?.date) : undefined,
+      shift: existingFields?.shift === 'morning' || existingFields?.shift === 'noon' ? (existingFields.shift as 'morning' | 'noon') : undefined,
+      township: typeof existingFields?.township === 'string' ? String(existingFields?.township) : undefined,
+      team_size: typeof existingFields?.team_size === 'number' ? Number(existingFields?.team_size) : undefined,
+      bus_stop: typeof existingFields?.bus_stop === 'string' ? String(existingFields?.bus_stop) : null,
+      address: typeof existingFields?.address === 'string' ? String(existingFields?.address) : null,
+    }, history)
+  }
+
+  if (payload === 'DATE_REDO') {
+    const serviceRequest = await getOrCreateServiceRequest(psid, '')
+    const existingFields = (serviceRequest?.collected_fields_json ?? {}) as Record<string, unknown>
+    const { date, date_confirmed, ...rest } = existingFields
+    if (serviceRequest?.id) {
+      await supabaseAdmin.from('service_requests').update({ collected_fields_json: rest, updated_at: new Date().toISOString() }).eq('id', serviceRequest.id)
+    }
+    return {
+      text: 'ဘယ်ရက် ခေါ်ချင်ပါသလဲ?',
+      quickReplies: [
+        { content_type: 'text', title: 'ဒီနေ့', payload: 'TODAY' },
+        { content_type: 'text', title: 'မနက်ဖြန်', payload: 'TOMORROW' },
+        { content_type: 'text', title: 'ကိုယ်တိုင်ရိုက်', payload: 'DATE_CUSTOM' },
+      ],
+    }
+  }
+
+  if (payload === 'TODAY' || payload === 'TOMORROW' || payload === 'THIS_SAT') {
+    const date = new Date()
+    if (payload === 'TOMORROW') date.setDate(date.getDate() + 1)
+    const isoDate = payload === 'THIS_SAT' ? getNextSaturdayIso() : date.toISOString().split('T')[0]
+    const serviceRequest = await getOrCreateServiceRequest(psid, '')
+    const existingFields = (serviceRequest?.collected_fields_json ?? {}) as Record<string, unknown>
+    const mergedFields = { ...existingFields, date: isoDate, date_confirmed: false }
+    if (serviceRequest?.id) {
+      await supabaseAdmin.from('service_requests').update({ collected_fields_json: mergedFields, updated_at: new Date().toISOString() }).eq('id', serviceRequest.id)
+    }
+    const history = await loadConversationHistory(psid)
+    return handleBookingIntent(psid, {
+      intent: 'booking',
+      service_type: typeof existingFields?.service_type === 'string' ? String(existingFields?.service_type) : undefined,
+      date: isoDate,
+      shift: existingFields?.shift === 'morning' || existingFields?.shift === 'noon' ? (existingFields.shift as 'morning' | 'noon') : undefined,
+      township: typeof existingFields?.township === 'string' ? String(existingFields?.township) : undefined,
+      team_size: typeof existingFields?.team_size === 'number' ? Number(existingFields?.team_size) : undefined,
+      bus_stop: typeof existingFields?.bus_stop === 'string' ? String(existingFields?.bus_stop) : null,
+      address: typeof existingFields?.address === 'string' ? String(existingFields?.address) : null,
+    }, history)
+  }
+
+  if (payload === 'DATE_CUSTOM') {
+    return { text: 'ဘယ်ရက် ခေါ်ချင်ပါသလဲ?' }
+  }
+
+  if (payload === 'ADDR_OK') {
+    const serviceRequest = await getOrCreateServiceRequest(psid, '')
+    const existingFields = (serviceRequest?.collected_fields_json ?? {}) as Record<string, unknown>
+    const mergedFields = { ...existingFields, addr_confirmed: true }
+    if (serviceRequest?.id) {
+      await supabaseAdmin.from('service_requests').update({ collected_fields_json: mergedFields, updated_at: new Date().toISOString() }).eq('id', serviceRequest.id)
+    }
+    const history = await loadConversationHistory(psid)
+    return handleBookingIntent(psid, {
+      intent: 'booking',
+      service_type: typeof existingFields?.service_type === 'string' ? String(existingFields?.service_type) : undefined,
+      date: typeof existingFields?.date === 'string' ? String(existingFields?.date) : undefined,
+      shift: existingFields?.shift === 'morning' || existingFields?.shift === 'noon' ? (existingFields.shift as 'morning' | 'noon') : undefined,
+      township: typeof existingFields?.township === 'string' ? String(existingFields?.township) : undefined,
+      team_size: typeof existingFields?.team_size === 'number' ? Number(existingFields?.team_size) : undefined,
+      bus_stop: typeof existingFields?.bus_stop === 'string' ? String(existingFields?.bus_stop) : null,
+      address: typeof existingFields?.address === 'string' ? String(existingFields?.address) : null,
+    }, history)
+  }
+
+  if (payload === 'ADDR_REDO') {
+    const serviceRequest = await getOrCreateServiceRequest(psid, '')
+    const existingFields = (serviceRequest?.collected_fields_json ?? {}) as Record<string, unknown>
+    const { township, bus_stop, address, addr_confirmed, ...rest } = existingFields
+    if (serviceRequest?.id) {
+      await supabaseAdmin.from('service_requests').update({ collected_fields_json: rest, updated_at: new Date().toISOString() }).eq('id', serviceRequest.id)
+    }
+    return { text: 'မြို့နယ်၊ အနီးဆုံးကားမှတ်တိုင်နဲ့ လိပ်စာ ပြောပြပေးပါ\nဥပမာ: ဗဟန်း၊ ရွှေတိဂုံဘုရားမှတ်တိုင်၊ အမှတ်(၁၂) ဗိုလ်ချုပ်လမ်း' }
+  }
+
+  if (payload === 'TEAM_MULTI') {
+    return {
+      text: 'အကူ ဘယ်နှစ်ယောက် လိုပါသလဲ?',
+      quickReplies: [
+        { content_type: 'text', title: '2 ယောက်', payload: 'TEAM_2' },
+        { content_type: 'text', title: '3 ယောက်', payload: 'TEAM_3' },
+        { content_type: 'text', title: '4+ ယောက်', payload: 'TEAM_4PLUS' },
+      ],
+    }
+  }
+
+  if (payload.startsWith('TEAM_')) {
+    const parsedTeamSize = payload === 'TEAM_2' ? 2 : payload === 'TEAM_3' ? 3 : 4
+    const serviceRequest = await getOrCreateServiceRequest(psid, '')
+    const existingFields = (serviceRequest?.collected_fields_json ?? {}) as Record<string, unknown>
+    const mergedFields = { ...existingFields, team_size: parsedTeamSize }
+    if (serviceRequest?.id) {
+      await supabaseAdmin.from('service_requests').update({ collected_fields_json: mergedFields, updated_at: new Date().toISOString() }).eq('id', serviceRequest.id)
+    }
+    if (payload === 'TEAM_4PLUS') {
+      return { text: 'ဘယ်နှစ်ယောက်လဲ?' }
+    }
+    return {
+      text: `${parsedTeamSize} ယောက်အတွက် ဝန်ဆောင်မှု ရွေးပါရှင်`,
+      quickReplies: buildServiceQuickReplies(parsedTeamSize),
+    }
+  }
+
+  if (payload === 'ADDON_CHANGE') {
+    const serviceRequest = await getOrCreateServiceRequest(psid, '')
+    const existingFields = (serviceRequest?.collected_fields_json ?? {}) as Record<string, unknown>
+    const { addon_type, addon_qty, addon_price, addon_locked, ...rest } = existingFields
+    if (serviceRequest?.id) {
+      await supabaseAdmin.from('service_requests').update({ collected_fields_json: { ...rest, addon_locked: false }, updated_at: new Date().toISOString() }).eq('id', serviceRequest.id)
+    }
+    const history = await loadConversationHistory(psid)
+    return handleBookingIntent(psid, {
+      intent: 'booking',
+      service_type: typeof existingFields?.service_type === 'string' ? String(existingFields?.service_type) : undefined,
+      date: typeof existingFields?.date === 'string' ? String(existingFields?.date) : undefined,
+      shift: existingFields?.shift === 'morning' || existingFields?.shift === 'noon' ? (existingFields.shift as 'morning' | 'noon') : undefined,
+      township: typeof existingFields?.township === 'string' ? String(existingFields?.township) : undefined,
+      team_size: typeof existingFields?.team_size === 'number' ? Number(existingFields?.team_size) : undefined,
+      bus_stop: typeof existingFields?.bus_stop === 'string' ? String(existingFields?.bus_stop) : null,
+      address: typeof existingFields?.address === 'string' ? String(existingFields?.address) : null,
+    }, history)
+  }
+
+  if (payload === 'ADDON_NONE' || payload.startsWith('ADDON_')) {
+    const serviceRequest = await getOrCreateServiceRequest(psid, '')
+    const existingFields = (serviceRequest?.collected_fields_json ?? {}) as Record<string, unknown>
+    let nextAddon: Record<string, unknown>
+    if (payload === 'ADDON_NONE') {
+      nextAddon = { addon_type: null, addon_qty: 0, addon_price: 0, addon_id: null }
+    } else {
+      const parsedAddon = parseAddonPayload(payload)
+      if (!parsedAddon) {
+        nextAddon = { addon_type: null, addon_qty: 0, addon_price: 0, addon_id: null }
+      } else {
+        const resolved = await resolveAddonByType(parsedAddon.addon_type)
+        const qty = parsedAddon.addon_qty
+        const unitPrice = resolved?.price ?? 0
+        if (!resolved) {
+          console.warn('[Messenger] ADDON_ selection: could not resolve addon', parsedAddon.addon_type)
+        }
+        nextAddon = {
+          addon_type: parsedAddon.addon_type,
+          addon_qty: qty,
+          addon_price: unitPrice * qty,
+          addon_id: resolved?.id ?? null,
+        }
+      }
+    }
+    const mergedFields = { ...existingFields, ...nextAddon, addon_locked: true }
+    if (serviceRequest?.id) {
+      await supabaseAdmin.from('service_requests').update({ collected_fields_json: mergedFields, updated_at: new Date().toISOString() }).eq('id', serviceRequest.id)
+    }
+    const history = await loadConversationHistory(psid)
+    return handleBookingIntent(psid, {
+      intent: 'booking',
+      service_type: typeof existingFields?.service_type === 'string' ? String(existingFields?.service_type) : undefined,
+      date: typeof existingFields?.date === 'string' ? String(existingFields?.date) : undefined,
+      shift: existingFields?.shift === 'morning' || existingFields?.shift === 'noon' ? (existingFields.shift as 'morning' | 'noon') : undefined,
+      township: typeof existingFields?.township === 'string' ? String(existingFields?.township) : undefined,
+      team_size: typeof existingFields?.team_size === 'number' ? Number(existingFields?.team_size) : undefined,
+      bus_stop: typeof existingFields?.bus_stop === 'string' ? String(existingFields?.bus_stop) : null,
+      address: typeof existingFields?.address === 'string' ? String(existingFields?.address) : null,
+    }, history)
+  }
+
+  if (payload === 'EDIT_BOOKING') {
+    return {
+      text: 'ဘာပြင်ချင်ပါသလဲ?',
+      quickReplies: [
+        { content_type: 'text', title: 'ရက်ပြင်', payload: 'EDIT_DATE' },
+        { content_type: 'text', title: 'Shift ပြင်', payload: 'EDIT_SHIFT' },
+        { content_type: 'text', title: 'လိပ်စာပြင်', payload: 'EDIT_ADDR' },
+        { content_type: 'text', title: 'Service ပြင်', payload: 'EDIT_SVC' },
+      ],
+    }
+  }
+
+  if (payload.startsWith('EDIT_')) {
+    const serviceRequest = await getOrCreateServiceRequest(psid, '')
+    const existingFields = (serviceRequest?.collected_fields_json ?? {}) as Record<string, unknown>
+
+    if (payload === 'EDIT_DATE') {
+      const { date, date_confirmed, ...rest } = existingFields
+      if (serviceRequest?.id) { await supabaseAdmin.from('service_requests').update({ collected_fields_json: rest, updated_at: new Date().toISOString() }).eq('id', serviceRequest.id) }
+      return { text: 'ဘယ်ရက် ခေါ်ချင်ပါသလဲ?', quickReplies: [{ content_type: 'text', title: 'ဒီနေ့', payload: 'TODAY' }, { content_type: 'text', title: 'မနက်ဖြန်', payload: 'TOMORROW' }, { content_type: 'text', title: 'ကိုယ်တိုင်ရိုက်', payload: 'DATE_CUSTOM' }] }
+    }
+    if (payload === 'EDIT_SHIFT') {
+      const { shift, ...rest } = existingFields
+      if (serviceRequest?.id) { await supabaseAdmin.from('service_requests').update({ collected_fields_json: rest, updated_at: new Date().toISOString() }).eq('id', serviceRequest.id) }
+      const shiftBase = `SELECT_SHIFT|${existingFields?.service_type || ''}|${existingFields?.date || ''}|${existingFields?.township || 'unknown'}`
+      return { text: 'ဘယ်အချိန်ဆိုင်း ရွေးချယ်လိုပါသလဲရှင်?', quickReplies: [{ content_type: 'text', title: '🌅 မနက်ဆိုင်း (9AM-12PM)', payload: `${shiftBase}|morning` }, { content_type: 'text', title: '🌞 နေ့ဆိုင်း (2PM-5PM)', payload: `${shiftBase}|noon` }] }
+    }
+    if (payload === 'EDIT_ADDR') {
+      const { township, bus_stop, address, addr_confirmed, ...rest } = existingFields
+      if (serviceRequest?.id) { await supabaseAdmin.from('service_requests').update({ collected_fields_json: rest, updated_at: new Date().toISOString() }).eq('id', serviceRequest.id) }
+      return { text: 'မြို့နယ်၊ အနီးဆုံးကားမှတ်တိုင်နဲ့ လိပ်စာ ပြောပြပေးပါ\nဥပမာ: ဗဟန်း၊ ရွှေတိဂုံဘုရားမှတ်တိုင်၊ အမှတ်(၁၂) ဗိုလ်ချုပ်လမ်း' }
+    }
+    if (payload === 'EDIT_SVC') {
+      const { service_type, team_size, ...rest } = existingFields
+      if (serviceRequest?.id) { await supabaseAdmin.from('service_requests').update({ collected_fields_json: rest, updated_at: new Date().toISOString() }).eq('id', serviceRequest.id) }
+      return { text: 'ဘယ် ဝန်ဆောင်မှု အမျိုးအစား ချင်ပါသလဲရှင်?', quickReplies: [...buildServiceQuickReplies(1), { content_type: 'text', title: '2 ယောက်နဲ့အထက်', payload: 'TEAM_MULTI' }] }
+    }
+  }
+
+  if (payload === 'CONFIRM_PAY') {
+    const serviceRequest = await getOrCreateServiceRequest(psid, '')
+    const fields = (serviceRequest?.collected_fields_json ?? {}) as Record<string, unknown>
+    const customer = await getOrCreateCustomer(psid)
+    const serviceType = typeof fields?.service_type === 'string' ? fields.service_type : ''
+    const date = typeof fields?.date === 'string' ? fields.date : ''
+    const shiftField = fields?.shift === 'morning' || fields?.shift === 'noon' ? fields.shift : 'morning'
+    const township = typeof fields?.township === 'string' ? fields.township : ''
+    const teamSize = typeof fields?.team_size === 'number' ? Number(fields.team_size) : 1
+    const addonPrice = typeof fields?.addon_price === 'number' ? Number(fields.addon_price) : 0
+
+    if (!serviceType || !date || !township) {
+      return { text: TEMPLATES.humanHandoff }
+    }
+
+    const service = await findMatchingService(serviceType)
+    if (!service) return { text: TEMPLATES.humanHandoff }
+    const pkg = await findActivePackage(customer.id, service.id)
+    const dateCtx = await getDateContext(date)
+    const servicePrice = effectiveServicePrice(service, dateCtx)
+    const priceBreakdown = calculatePrice({ servicePrice, dateCtx, teamSize, pkg, addonsTotal: addonPrice })
+
+    const pendingPayload: PendingPayload = {
+      serviceId: service.id, serviceName: service.name, durationHours: service.duration_hours,
+      tier: service.tier, date, shift: shiftField as 'morning' | 'noon', township, teamSize,
+      basePrice: priceBreakdown.basePrice, urgentFee: priceBreakdown.urgentFee,
+      holidayFee: priceBreakdown.holidayFee, addonsTotal: addonPrice,
+      discount: priceBreakdown.discount, totalPrice: priceBreakdown.totalPrice,
+      packageId: pkg?.id ?? 'none', sessionLabel: priceBreakdown.sessionLabel ?? 'none',
+    }
+
+    const addonTypeRaw =
+      typeof fields?.addon_type === 'string'
+        ? (fields.addon_type as MessengerAddonType | string)
+        : null
+    const addonQtyRaw =
+      typeof fields?.addon_qty === 'number' ? Math.max(1, Number(fields.addon_qty)) : 1
+    const storedAddonId = typeof fields?.addon_id === 'string' ? fields.addon_id : null
+
+    let addonIds: string[] = []
+    if (addonTypeRaw && ['tools', 'chemicals', 'pro_kit'].includes(addonTypeRaw)) {
+      const q = addonQtyRaw
+      if (storedAddonId) {
+        addonIds = Array.from({ length: q }, () => storedAddonId)
+      } else {
+        const resolved = await resolveAddonByType(addonTypeRaw as MessengerAddonType)
+        if (resolved) addonIds = Array.from({ length: q }, () => resolved.id)
+      }
+    }
+
+    const booking = await createBooking(customer.id, DEFAULT_BRANCH, pendingPayload, addonIds)
+
+    if (pkg?.id) {
+      const nextUsed = Math.min((pkg.used_sessions ?? 0) + 1, pkg.total_sessions ?? 0)
+      const nextStatus = nextUsed >= (pkg.total_sessions ?? 0) ? 'fully_used' : 'active'
+      await supabaseAdmin.from('customer_packages').update({ used_sessions: nextUsed, status: nextStatus }).eq('id', pkg.id)
+    }
+
+    if (serviceRequest?.id) {
+      await supabaseAdmin.from('service_requests').update({ conversation_state: 'closed', status: 'closed', booking_id: booking.id, updated_at: new Date().toISOString() }).eq('id', serviceRequest.id)
+    }
+
+    return {
+      text: `Booking #${booking.booking_number} မှတ်သားပြီးပါပြီ! ✅\nငွေလက်ခံရရှိပါက ဝန်ဆောင်မှုအဖွဲ့ ဆက်သွယ်ပေးပါမယ်`,
+      relatedBookingId: booking.id,
+    }
+  }
+
+  const history = await loadConversationHistory(psid)
+  return handleFreeText(psid, payload, history)
+}
+
+// ── Free-text handler (AI-FIRST — no deterministic chain) ─────────────────────
+
+async function handleFreeText(
+  psid: string,
+  text: string,
+  history: ChatMessage[],
+  serviceRequest?: any
+): Promise<ReplyResult> {
+  const serviceRequestCtx = serviceRequest ?? (await getOrCreateServiceRequest(psid, ''))
+
+  // ── AI-FIRST: Let AI extract intent + all fields from any message ──────────
+  const intent = await extractBookingIntentFromHistory(history, text)
+
+  // Merge AI-extracted fields into collected_fields_json
+  if (serviceRequestCtx?.id && intent) {
+    const existingFields = (serviceRequestCtx?.collected_fields_json ?? {}) as Record<string, unknown>
+    const newFields: Record<string, unknown> = {}
+    if (intent.service_type) newFields.service_type = intent.service_type
+    if (intent.date) newFields.date = intent.date
+    if (intent.shift) newFields.shift = intent.shift
+    if (intent.township) newFields.township = intent.township
+    if (intent.bus_stop) newFields.bus_stop = intent.bus_stop
+    if (intent.address) newFields.address = intent.address
+    if (intent.team_size) newFields.team_size = intent.team_size
+    if (intent.customer_name) newFields.customer_name = intent.customer_name
+    if (intent.phone) newFields.phone = intent.phone
+
+    const mergedFields = { ...existingFields, ...newFields }
+
+    await supabaseAdmin
+      .from('service_requests')
+      .update({
+        collected_fields_json: mergedFields,
+        original_extracted_json: serviceRequestCtx.original_extracted_json ?? intent,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', serviceRequestCtx.id)
+
+    // Update customer record if AI extracted name/phone
+    if (intent.customer_name || intent.phone) {
+      const customer = await getOrCreateCustomer(psid)
+      if (intent.customer_name && (!customer?.name || customer?.name === 'Messenger Customer')) {
+        await supabaseAdmin.from('customers').update({ name: intent.customer_name, updated_at: new Date().toISOString() }).eq('id', customer.id)
+      }
+      if (intent.phone && (!customer?.phone || customer?.phone?.startsWith('FB-'))) {
+        await supabaseAdmin.from('customers').update({ phone: intent.phone, updated_at: new Date().toISOString() }).eq('id', customer.id)
+      }
+    }
+  }
+
+  if (!intent) {
+    const reply = await chat(
+      [...history, { role: 'user', content: text }],
+      MESSENGER_SYSTEM_PROMPT
+    )
+    return { text: reply }
+  }
+
+  switch (intent.intent) {
+    case 'booking':
+      if (
+        (intent?.service_type ?? '').toLowerCase().includes('deep') ||
+        (intent?.service_type ?? '').toLowerCase().includes('renovation') ||
+        (intent?.service_type ?? '').toLowerCase().includes('repair')
+      ) {
+        return {
+          text: 'Deep Cleaning / Renovation / Home Repair ဝန်ဆောင်မှုအတွက် Survey ဆင်းကြည့်ပြီးမှ quotation ပေးပါမယ်ရှင်။\nSurvey fee 30,000 ks ဖြစ်ပါတယ်။\nSurvey ချိန်းချင်ရင် ပြောပြပေးပါရှင်',
+        }
+      }
+      return handleBookingIntent(psid, intent, history)
+
+    case 'rebook':
+      return handleRebookIntent(psid, history)
+
+    case 'status_check': {
+      const customerId = serviceRequestCtx?.customer_id as string | undefined
+      if (!customerId) {
+        return { text: 'Booking စစ်ဖို့ အမည် သို့ ဖုန်းနံပါတ် ပြောပြပေးပါ' }
+      }
+      const { data: customerRow } = await supabaseAdmin.from('customers').select('name').eq('id', customerId).maybeSingle()
+      const { data: rows } = await supabaseAdmin.from('bookings').select('booking_number, status, service_date, shift').eq('customer_id', customerId).not('status', 'in', '(completed,cancelled)').order('created_at', { ascending: false }).limit(3)
+      if (!rows?.length) return { text: 'လက်ရှိ active booking မရှိပါ' }
+      const headerName = customerRow?.name ?? 'Customer'
+      const body = rows.map((b) => `#${b?.booking_number} | ${b?.service_date} | ${b?.shift} | ${b?.status}`).join('\n')
+      return { text: `${headerName} ရဲ့ Booking များ:\n${body}` }
+    }
+
+    default: {
+      // AI-first: if AI generated a clarifying question, use it
+      if (intent.clarifying_question) {
+        return { text: intent.clarifying_question }
+      }
+      const reply = await chat(
+        [...history, { role: 'user', content: text }],
+        MESSENGER_SYSTEM_PROMPT
+      )
+      return { text: reply }
+    }
+  }
+}
+
+async function handleRebookIntent(psid: string, history: ChatMessage[]): Promise<ReplyResult> {
+  const customer = await getOrCreateCustomer(psid).catch(() => null)
+  if (!customer?.id) return handleBookingIntent(psid, { intent: 'booking' }, history)
+
+  const { data: lastBooking } = await supabaseAdmin
+    .from('bookings')
+    .select('id, service_id, team_size, customer_id, service:services(name)')
+    .eq('customer_id', customer.id)
+    .eq('status', 'completed')
+    .order('created_at', { ascending: false })
+    .limit(1)
+    .maybeSingle()
+
+  if (!lastBooking) return handleBookingIntent(psid, { intent: 'booking' }, history)
+
+  const { data: addrRow } = await supabaseAdmin
+    .from('customer_addresses')
+    .select('township, address, bus_stop')
+    .eq('customer_id', customer.id)
+    .order('is_default', { ascending: false })
+    .order('created_at', { ascending: false })
+    .limit(1)
+    .maybeSingle()
+
+  const serviceType = Array.isArray(lastBooking?.service) ? lastBooking?.service?.[0]?.name : (lastBooking?.service as { name?: string } | null)?.name
+  const teamSize = Number(lastBooking?.team_size ?? 1) || 1
+  const township = addrRow?.township ?? customer?.township ?? ''
+  const address = addrRow?.address ?? customer?.address ?? ''
+  const busStop = (addrRow as { bus_stop?: string | null } | null)?.bus_stop ?? ''
+
+  const serviceRequest = await getOrCreateServiceRequest(psid, '')
+  if (serviceRequest?.id) {
+    const existing = (serviceRequest?.collected_fields_json ?? {}) as Record<string, unknown>
+    await supabaseAdmin.from('service_requests').update({
+      collected_fields_json: { ...existing, service_type: serviceType ?? '', team_size: teamSize, township, bus_stop: busStop, address, addr_confirmed: true, date_confirmed: false },
+      updated_at: new Date().toISOString(),
+    }).eq('id', serviceRequest.id)
+  }
+
+  return {
+    text: `${customer?.name ?? 'Customer'}! နောက်ဆုံး booking အတိုင်း ထပ်ခေါ်မှာလား?\n${serviceType ?? 'ဝန်ဆောင်မှု'} x ${teamSize} | ${township} | ${address}\n\nဘယ်ရက်?`,
+    quickReplies: [
+      { content_type: 'text', title: 'ဒီနေ့', payload: 'TODAY' },
+      { content_type: 'text', title: 'မနက်ဖြန်', payload: 'TOMORROW' },
+      { content_type: 'text', title: 'ဒီစနေ', payload: 'THIS_SAT' },
+      { content_type: 'text', title: 'ကိုယ်တိုင်ရိုက်', payload: 'DATE_CUSTOM' },
+    ],
+  }
+}
+
+// ── Booking intent handler ────────────────────────────────────────────────────
+
+async function handleBookingIntent(
+  psid: string,
+  intent: BookingIntent,
+  history: ChatMessage[]
+): Promise<ReplyResult> {
+  const serviceRequest = await getOrCreateServiceRequest(psid, '')
+  const existingFields = (serviceRequest?.collected_fields_json ?? {}) as Record<string, unknown>
+  const effectiveServiceType = intent.service_type ?? (typeof existingFields?.service_type === 'string' ? String(existingFields?.service_type) : '')
+  const effectiveTeamSize = intent.team_size ?? (typeof existingFields?.team_size === 'number' ? Number(existingFields?.team_size) : 1)
+  const effectiveDate = intent.date ?? (typeof existingFields?.date === 'string' ? String(existingFields?.date) : undefined)
+  const effectiveShift = intent.shift ?? (existingFields?.shift === 'morning' || existingFields?.shift === 'noon' ? (existingFields.shift as 'morning' | 'noon') : undefined)
+  const effectiveTownship = intent.township ?? (typeof existingFields?.township === 'string' ? String(existingFields?.township) : '')
+  const effectiveBusStop = intent.bus_stop ?? (typeof existingFields?.bus_stop === 'string' ? String(existingFields?.bus_stop) : '')
+  const effectiveAddress = intent.address ?? (typeof existingFields?.address === 'string' ? String(existingFields?.address) : '')
+  const customer = await getOrCreateCustomer(psid)
+  const hasRealName = !!customer?.name && customer?.name !== 'Messenger Customer'
+  const hasRealPhone = !!customer?.phone && !customer?.phone?.startsWith('FB-')
+  const storedCustomerName = typeof existingFields?.customer_name === 'string' ? String(existingFields?.customer_name).trim() : ''
+  const storedPhone = typeof existingFields?.phone === 'string' ? String(existingFields?.phone).trim() : ''
+  const isDateConfirmed = existingFields?.date_confirmed === true
+  const isAddrConfirmed = existingFields?.addr_confirmed === true
+  const addonPrice = typeof existingFields?.addon_price === 'number' ? Number(existingFields?.addon_price) : 0
+  const addonLocked = existingFields?.addon_locked === true
+  const hasCustomerName = hasRealName || !!storedCustomerName
+  const hasPhone = hasRealPhone || !!storedPhone
+
+  // ── Missing fields check — AI-first: ask ALL missing in 1 message ──────────
+  const missingFields: string[] = []
+  if (!effectiveServiceType) missingFields.push('ဝန်ဆောင်မှု အမျိုးအစား')
+  if (!hasCustomerName) missingFields.push('အမည်')
+  if (!hasPhone) missingFields.push('ဖုန်းနံပါတ်')
+  if (!effectiveDate) missingFields.push('ရက်')
+
+  if (missingFields.length > 0) {
+    // If only service_type missing, show buttons
+    if (missingFields.length === 1 && !effectiveServiceType) {
+      return {
+        text: 'ဘယ် ဝန်ဆောင်မှု အမျိုးအစား ချင်ပါသလဲရှင်?',
+        quickReplies: [
+          ...buildServiceQuickReplies(effectiveTeamSize),
+          { content_type: 'text', title: '2 ယောက်နဲ့အထက်', payload: 'TEAM_MULTI' },
+        ],
+      }
+    }
+    // Multiple fields missing — ask ALL in 1 natural message
+    if (intent.clarifying_question) {
+      return { text: intent.clarifying_question }
+    }
+    return { text: `${missingFields.join('၊ ')} ပြောပြပေးပါရှင်` }
+  }
+
+  // Update customer DB if needed
+  if (storedCustomerName && !hasRealName) {
+    await supabaseAdmin.from('customers').update({ name: storedCustomerName, updated_at: new Date().toISOString() }).eq('id', customer.id)
+  }
+  if (storedPhone && !hasRealPhone) {
+    await supabaseAdmin.from('customers').update({ phone: storedPhone, updated_at: new Date().toISOString() }).eq('id', customer.id)
+  }
+  if (serviceRequest?.id && !serviceRequest?.customer_id) {
+    await supabaseAdmin.from('service_requests').update({ customer_id: customer.id, updated_at: new Date().toISOString() }).eq('id', serviceRequest.id)
+  }
+
+  // Date confirm
+  if (effectiveDate && !isDateConfirmed) {
+    const formattedDate = formatDateLabel(effectiveDate)
+    const isSameDay = effectiveDate === new Date().toISOString().split('T')[0]
+    const is8hr = (effectiveServiceType ?? '').toLowerCase().includes('8hr')
+    const dateCtx = await getDateContext(effectiveDate)
+    let suffix = ''
+    if (isSameDay) suffix += '\n(Urgent fee 10,000 ks ပါမယ်နော်)'
+    if (is8hr && (dateCtx?.isWeekend || dateCtx?.isHoliday)) suffix += '\n(Weekend rate 120,000 ks)'
+
+    if (serviceRequest?.id) {
+      await supabaseAdmin.from('service_requests').update({ collected_fields_json: { ...existingFields, date: effectiveDate, date_confirmed: false }, updated_at: new Date().toISOString() }).eq('id', serviceRequest.id)
+    }
+    return {
+      text: `${formattedDate} ဟုတ်ပါသလား?${suffix}`,
+      quickReplies: [
+        { content_type: 'text', title: 'ဟုတ်ပါတယ်', payload: 'DATE_OK' },
+        { content_type: 'text', title: 'မဟုတ်ပါ', payload: 'DATE_REDO' },
+      ],
+    }
+  }
+
+  // Shift
+  if (!effectiveShift) {
+    const is8hr = (effectiveServiceType ?? '').toLowerCase().includes('8hr')
+    if (is8hr) {
+      if (serviceRequest?.id) {
+        await supabaseAdmin.from('service_requests').update({ collected_fields_json: { ...existingFields, shift: 'full_day' }, updated_at: new Date().toISOString() }).eq('id', serviceRequest.id)
+      }
+    } else {
+      const shiftBase = `SELECT_SHIFT|${effectiveServiceType}|${effectiveDate}|${effectiveTownship || 'unknown'}`
+      return {
+        text: 'ဘယ်အချိန်ဆိုင်း ရွေးချယ်လိုပါသလဲရှင်?',
+        quickReplies: [
+          { content_type: 'text', title: '🌅 မနက်ဆိုင်း (9AM-12PM)', payload: `${shiftBase}|morning` },
+          { content_type: 'text', title: '🌞 နေ့ဆိုင်း (2PM-5PM)', payload: `${shiftBase}|noon` },
+        ],
+      }
+    }
+  }
+
+  // Address
+  if (!effectiveTownship || !isAddrConfirmed) {
+    return { text: 'မြို့နယ်၊ အနီးဆုံးကားမှတ်တိုင်နဲ့ လိပ်စာ ပြောပြပေးပါ\nဥပမာ: ဗဟန်း၊ ရွှေတိဂုံဘုရားမှတ်တိုင်၊ အမှတ်(၁၂) ဗိုလ်ချုပ်လမ်း' }
+  }
+
+  // All fields present — validate + confirm card
+  const service_type = effectiveServiceType
+  const date = effectiveDate!
+  const township = effectiveTownship
+  const shift = ((existingFields?.shift as string) ?? effectiveShift ?? 'morning') as 'morning' | 'noon' | 'full_day'
+  const shiftForOps = shift === 'full_day' ? 'morning' : shift
+  const teamSize = effectiveTeamSize
+
+  const service = await findMatchingService(service_type)
+  if (!service) {
+    return {
+      text: `ဆောရီပါ — "${service_type}" ဝန်ဆောင်မှု မတွေ့ပါဘူး။`,
+      quickReplies: [
+        { content_type: 'text', title: '3hr Standard', payload: 'SELECT_SERVICE|3hr standard' },
+        { content_type: 'text', title: '3hr VIP', payload: 'SELECT_SERVICE|3hr vip' },
+        { content_type: 'text', title: '8hr Standard', payload: 'SELECT_SERVICE|8hr standard' },
+        { content_type: 'text', title: '8hr VIP', payload: 'SELECT_SERVICE|8hr vip' },
+      ],
+    }
+  }
+
+  if (violates48HrRule(date, service.duration_hours)) {
+    return { text: TEMPLATES.error48Hr(service.name) }
+  }
+
+  const dateCtx = await getDateContext(date)
+  const servicePrice = effectiveServicePrice(service, dateCtx)
+  const workerCount = await countAvailableWorkers(date, shiftForOps, service.tier)
+  if (workerCount === 0) {
+    return { text: TEMPLATES.errorNoWorkers(formatDateLabel(date), SHIFT_TIMES[shift]) }
+  }
+
+  const pkg = await findActivePackage(customer.id, service.id)
+  const priceBreakdown = calculatePrice({ servicePrice, dateCtx, teamSize, pkg, addonsTotal: addonPrice })
+
+  const dateLabel = formatDateLabel(date)
+  const shiftLabel = SHIFT_TIMES[shift]
+  const customerName = (storedCustomerName || customer?.name || 'Customer').trim()
+  const showPaymentInfo = !pkg || addonPrice > 0
+  const packageLabel = pkg ? `Package ${(pkg.used_sessions ?? 0) + 1}/${pkg.total_sessions}` : undefined
+
+  if (serviceRequest?.id) {
+    await supabaseAdmin.from('service_requests').update({
+      collected_fields_json: {
+        ...existingFields, service_type, team_size: teamSize, date, shift, township,
+        bus_stop: effectiveBusStop, address: effectiveAddress, service_id: service.id,
+        service_name: service.name, service_price: priceBreakdown.basePrice,
+        total_price: priceBreakdown.totalPrice, package_id: pkg?.id ?? null,
+        package_total_sessions: pkg?.total_sessions ?? null,
+        package_used_sessions: pkg?.used_sessions ?? null, addon_price: addonPrice,
+      },
+      updated_at: new Date().toISOString(),
+    }).eq('id', serviceRequest.id)
+  }
+
+  const cardText = buildConfirmCardText({
+    name: customerName, service: service.name, teamSize, date: dateLabel,
+    shift: shiftLabel, township, busStop: String(effectiveBusStop ?? ''),
+    address: String(effectiveAddress ?? ''), servicePrice: priceBreakdown.basePrice,
+    total: priceBreakdown.totalPrice, packageLabel, showPaymentInfo,
+  })
+
+  let quickReplies: QuickReply[] = []
+  const addonButtons = teamSize >= 2
+    ? [
+        { content_type: 'text' as const, title: '2 စုံ Pro-Kit 60,000', payload: 'ADDON_PRO_2' },
+        { content_type: 'text' as const, title: '1 စုံ Pro-Kit 30,000', payload: 'ADDON_PRO_1' },
+        { content_type: 'text' as const, title: '2 စုံ Tools 24,000', payload: 'ADDON_TOOLS_2' },
+        { content_type: 'text' as const, title: '1 စုံ Tools 12,000', payload: 'ADDON_TOOLS_1' },
+        { content_type: 'text' as const, title: 'မလိုပါ', payload: 'ADDON_NONE' },
+      ]
+    : [
+        { content_type: 'text' as const, title: 'Tools 12,000', payload: 'ADDON_TOOLS' },
+        { content_type: 'text' as const, title: 'Chemicals 21,000', payload: 'ADDON_CHEM' },
+        { content_type: 'text' as const, title: 'Pro-Kit 30,000', payload: 'ADDON_PRO' },
+        { content_type: 'text' as const, title: 'မလိုပါ', payload: 'ADDON_NONE' },
+      ]
+  const actionButtons: QuickReply[] = [
+    { content_type: 'text', title: 'အတည်ပြု + ငွေချေမယ်', payload: 'CONFIRM_PAY' },
+    { content_type: 'text', title: 'ပယ်ဖျက်', payload: 'CANCEL_BOOKING' },
+    { content_type: 'text', title: 'ပြင်ချင်တယ်', payload: 'EDIT_BOOKING' },
+  ]
+
+  if (addonLocked) {
+    quickReplies = addonPrice > 0
+      ? [{ content_type: 'text', title: 'ပစ္စည်း ပြောင်းမယ်', payload: 'ADDON_CHANGE' }, ...actionButtons]
+      : actionButtons
+  } else {
+    quickReplies = [...addonButtons, ...actionButtons]
+  }
+
+  return { text: cardText, quickReplies }
+}
+
+// ── Shift selection ───────────────────────────────────────────────────────────
+
+async function handleShiftSelection(psid: string, payload: string): Promise<ReplyResult> {
+  const [, serviceType, date, township, shiftRaw] = payload.split('|')
+  const shift = shiftRaw as 'morning' | 'noon'
+  if (!serviceType || !date || !township || !shift) return { text: TEMPLATES.humanHandoff }
+  const serviceRequest = await getOrCreateServiceRequest(psid, '')
+  const fields = (serviceRequest?.collected_fields_json ?? {}) as Record<string, unknown>
+  const teamSize = typeof fields?.team_size === 'number' ? Number(fields.team_size) : 1
+  const history = await loadConversationHistory(psid)
+  return handleBookingIntent(psid, { intent: 'booking', service_type: serviceType, date, shift, township, team_size: teamSize }, history)
+}
+
+// ── Inquiry ───────────────────────────────────────────────────────────────────
+
+async function handleInquiryIntent(): Promise<ReplyResult> {
+  const { services, addons } = await fetchPricingData()
+  return {
+    text: TEMPLATES.priceList({ services, addons }),
+    quickReplies: [
+      { content_type: 'text', title: '📅 Booking ချင်တယ်', payload: 'SELECT_SERVICE|3hr standard' },
+      { content_type: 'text', title: '❓ အခြားမေးမြန်းမည်', payload: 'OTHER_INQUIRY' },
+    ],
+  }
+}
+
+// ── Cancellation ──────────────────────────────────────────────────────────────
+
+async function handleCancellationIntent(psid: string, history: ChatMessage[]): Promise<ReplyResult> {
+  const reply = await chat([...history, { role: 'user', content: `ဖျက်ချင်ပါတယ်` }], MESSENGER_SYSTEM_PROMPT)
+  return { text: reply }
+}
+
+// ── Complaint ─────────────────────────────────────────────────────────────────
+
+async function handleComplaintIntent(psid: string, userMessage: string): Promise<ReplyResult> {
+  const customer = await getOrCreateCustomer(psid).catch(() => null)
+  let bookingId: string | null = null
+  if (customer) {
+    const { data: lastBooking } = await supabaseAdmin.from('bookings').select('id').eq('customer_id', customer.id).order('created_at', { ascending: false }).limit(1).maybeSingle()
+    bookingId = lastBooking?.id ?? null
+  }
+  const noteContent = `[PSID:${psid}] ` + (userMessage.trim() ? `Customer complaint/handoff via Messenger: "${userMessage.slice(0, 480)}"` : `Customer triggered handoff (no message text)`)
+  await supabaseAdmin.from('booking_notes').insert({ booking_id: bookingId, author: 'ai_agent', content: noteContent })
+  return { text: TEMPLATES.complaintAck }
+}
+
+// ── Conversation history ──────────────────────────────────────────────────────
+
+async function loadConversationHistory(psid: string): Promise<ChatMessage[]> {
+  const { data: messages } = await supabaseAdmin
+    .from('message_log')
+    .select('direction, message_text')
+    .or(`sender_id.eq.${psid},recipient_id.eq.${psid}`)
+    .eq('channel', 'messenger')
+    .order('created_at', { ascending: false })
+    .limit(HISTORY_WINDOW)
+
+  if (!messages?.length) return []
+  return messages.reverse().filter((m) => m.message_text).map((m) => ({
+    role: m.direction === 'inbound' ? 'user' : 'assistant',
+    content: m.message_text!,
+  }))
+}
+
+// ── Logging ───────────────────────────────────────────────────────────────────
+
+async function logMessage(entry: InsertMessageLog): Promise<void> {
+  const { error } = await supabaseAdmin.from('message_log').insert(entry)
+  if (error) console.error('[Messenger] Failed to log message:', error.message)
+}
+
+// ── Date formatting ───────────────────────────────────────────────────────────
+
+function formatDateLabel(iso: string): string {
+  const d = new Date(iso + 'T00:00:00')
+  const datePart = d.toLocaleDateString('en-GB', {
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
+  })
+  const weekday = d.toLocaleDateString('en-US', { weekday: 'long' })
+  return `${datePart} (${weekday})`
+}

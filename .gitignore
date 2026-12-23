@@ -1,0 +1,24 @@
+.vercel
+node_modules
+.env
+.env.local
+.env.production
+.next/
+
+.DS_Store
+**/.DS_Store
+
+# Playwright (Phase 4B)
+/test-results/
+/playwright-report/
+/blob-report/
+/playwright/.cache/
+
+# Path A Protection cleanup (Apr 25 2026)
+tsconfig.tsbuildinfo
+*.bak
+
+# Async Founder Setup (Apr 28 2026)
+.claude/worktrees/
+.claude/settings.local.json
+

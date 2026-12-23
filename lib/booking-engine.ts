@@ -1,0 +1,643 @@
+/**
+ * MyanAnts Booking Engine
+ * Pure business-logic layer: service matching, pricing, availability,
+ * booking creation. No Messenger-specific code lives here.
+ */
+
+import { supabaseAdmin } from './supabase'
+import { logRequestEvent } from './logRequestEvent'
+import type {
+  Customer,
+  Service,
+  CustomerPackage,
+  Booking,
+  WorkerTier,
+  Branch,
+} from '@/types/database'
+
+// ── Public constants ──────────────────────────────────────────────────────────
+
+export const SHIFT_TIMES = {
+  morning: '9:00 AM – 12:00 PM (မနက်ဆိုင်း)',
+  noon: '2:00 PM – 5:00 PM (နေ့ဆိုင်း)',
+  full_day: '9:00 AM - 5:00 PM',
+} as const
+
+export const URGENT_FEE = 10_000   // same-day booking surcharge
+export const HOLIDAY_FEE = 10_000  // public holiday surcharge
+
+// ── Types ─────────────────────────────────────────────────────────────────────
+
+export interface DateContext {
+  isWeekend: boolean
+  isHoliday: boolean
+  isSameDay: boolean
+  holidayName?: string
+}
+
+export interface PriceBreakdown {
+  basePrice: number       // effective per-session price (package rate or single rate)
+  urgentFee: number
+  holidayFee: number
+  addonsTotal: number
+  discount: number        // savings vs single-booking (package discount)
+  totalPrice: number
+  packageSessionsLeft?: number
+  sessionLabel?: string   // e.g. "Session 3/10"
+}
+
+/**
+ * Everything needed to create a booking, encoded in quick-reply payloads
+ * so we never need a server-side session store.
+ */
+export interface PendingPayload {
+  serviceId: string
+  serviceName: string          // display name for confirmation message
+  durationHours: number
+  tier: WorkerTier
+  date: string                 // YYYY-MM-DD
+  shift: 'morning' | 'noon' | 'full_day'
+  township: string
+  teamSize: number
+  basePrice: number
+  urgentFee: number
+  holidayFee: number
+  addonsTotal: number
+  discount: number
+  totalPrice: number
+  packageId: string            // 'none' when not a package booking
+  sessionLabel: string         // 'none' when not a package booking
+}
+
+// ── Payload encode / decode ───────────────────────────────────────────────────
+
+/** Encode booking draft into a Messenger quick-reply payload string (≤1000 chars). */
+export function encodePendingPayload(p: PendingPayload): string {
+  // base64-encode to handle Unicode township names and keep the payload URL-safe
+  const json = JSON.stringify(p)
+  const b64 = Buffer.from(json, 'utf-8').toString('base64')
+  return `CONFIRM_BOOKING|${b64}`
+}
+
+/** Decode a CONFIRM_BOOKING quick-reply payload back into a PendingPayload. */
+export function decodePendingPayload(raw: string): PendingPayload | null {
+  if (!raw.startsWith('CONFIRM_BOOKING|')) return null
+  try {
+    const b64 = raw.slice('CONFIRM_BOOKING|'.length)
+    return JSON.parse(Buffer.from(b64, 'base64').toString('utf-8')) as PendingPayload
+  } catch {
+    return null
+  }
+}
+
+// ── Customer ──────────────────────────────────────────────────────────────────
+
+/**
+ * Look up customer by Messenger PSID.
+ * If not found, create a stub record so the booking flow can continue.
+ * The manager can fill in the real name/phone later via the admin dashboard.
+ */
+export async function getOrCreateCustomer(psid: string): Promise<Customer> {
+  const { data: existing } = await supabaseAdmin
+    .from('customers')
+    .select('*')
+    .eq('messenger_psid', psid)
+    .maybeSingle()
+
+  if (existing) return existing
+
+  // Generate a unique placeholder phone from the PSID
+  const placeholderPhone = `FB-${psid.slice(0, 12)}`
+
+  const { data: created, error } = await supabaseAdmin
+    .from('customers')
+    .insert({
+      name: 'Messenger Customer',
+      phone: placeholderPhone,
+      messenger_psid: psid,
+    })
+    .select()
+    .single()
+
+  if (error) throw new Error(`Failed to create customer: ${error.message}`)
+  return created
+}
+
+// ── Date context ──────────────────────────────────────────────────────────────
+
+/** Return weekend / holiday / same-day flags for a given ISO date string. */
+export async function getDateContext(date: string): Promise<DateContext> {
+  const today = new Date().toISOString().split('T')[0]
+  const d = new Date(date + 'T00:00:00')
+  const dow = d.getDay() // 0=Sun, 6=Sat
+
+  const isWeekend = dow === 0 || dow === 6
+  const isSameDay = date === today
+
+  const { data: holiday } = await supabaseAdmin
+    .from('holidays')
+    .select('name')
+    .eq('date', date)
+    .maybeSingle()
+
+  return {
+    isWeekend,
+    isHoliday: !!holiday,
+    isSameDay,
+    holidayName: holiday?.name,
+  }
+}
+
+/**
+ * Return the correct price for a service on a given date.
+ * If service_date is weekend or holiday → use weekend_price (if set).
+ */
+export function effectiveServicePrice(service: Service, ctx: DateContext): number {
+  if ((ctx.isWeekend || ctx.isHoliday) && service.weekend_price !== null) {
+    return service.weekend_price
+  }
+  return service.base_price
+}
+
+// ── 48-hour advance booking rule (8hr services only) ─────────────────────────
+
+/**
+ * Returns true if an 8hr service would violate the 48-hour advance booking rule.
+ * Safe to call on 3hr services — always returns false.
+ */
+export function violates48HrRule(date: string, durationHours: number): boolean {
+  if (durationHours < 8) return false
+  // Assume morning shift (09:00) as earliest service start
+  const serviceStart = new Date(`${date}T09:00:00`).getTime()
+  const hoursUntil = (serviceStart - Date.now()) / 36e5
+  return hoursUntil < 48
+}
+
+// ── Worker availability ───────────────────────────────────────────────────────
+
+/**
+ * Count how many workers of the required tier have declared availability
+ * for `date` / `shift` and are not already assigned to another booking.
+ *
+ * Returns 0 if no workers are available (caller should reject the booking).
+ */
+export async function countAvailableWorkers(
+  date: string,
+  shift: 'morning' | 'noon' | 'full_day',
+  tier: WorkerTier
+): Promise<number> {
+  const shiftForQuery: 'morning' | 'noon' = shift === 'full_day' ? 'morning' : shift
+  const d = new Date(date + 'T00:00:00')
+  const DOW_NAMES = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat']
+  const dayName = DOW_NAMES[d.getDay()]
+
+  // Monday of the target week
+  const daysToMon = d.getDay() === 0 ? -6 : 1 - d.getDay()
+  const mon = new Date(d)
+  mon.setDate(d.getDate() + daysToMon)
+  const weekStart = mon.toISOString().split('T')[0]
+
+  // Workers who have scheduled availability for that day+shift this week
+  const { data: schedules } = await supabaseAdmin
+    .from('worker_schedules')
+    .select('worker_id')
+    .eq('week_start', weekStart)
+    .contains('available_days', [dayName])
+    .contains('available_shifts', [shiftForQuery])
+
+  const scheduledIds = (schedules ?? []).map((s) => s.worker_id)
+  if (!scheduledIds.length) return 0
+
+  // Filter to correct tier + active employment
+  const { data: eligible } = await supabaseAdmin
+    .from('workers')
+    .select('id')
+    .in('id', scheduledIds)
+    .eq('tier', tier)
+    .eq('employment_status', 'active')
+
+  const eligibleIds = (eligible ?? []).map((w) => w.id)
+  if (!eligibleIds.length) return 0
+
+  // Find workers already assigned on this date+shift (accepted or offered)
+  const { data: busyAssignments } = await supabaseAdmin
+    .from('booking_assignments')
+    .select('worker_id, booking:bookings!inner(service_date, shift, status)')
+    .in('worker_id', eligibleIds)
+    .in('assignment_status', ['offered', 'accepted'])
+
+  // Filter to assignments that actually conflict (same date+shift, not cancelled)
+  type BookingSnap = { service_date: string; shift: string; status: string }
+  const busyWorkerIds = new Set(
+    (busyAssignments ?? [])
+      .filter((a) => {
+        // Supabase returns the joined booking as an array when using !inner
+        const raw = a.booking
+        const b: BookingSnap | null = Array.isArray(raw)
+          ? (raw[0] as BookingSnap) ?? null
+          : (raw as unknown as BookingSnap) ?? null
+        return (
+          b &&
+          b.service_date === date &&
+          b.shift === shiftForQuery &&
+          !['cancelled', 'completed'].includes(b.status)
+        )
+      })
+      .map((a) => a.worker_id)
+  )
+
+  const freeWorkers = eligibleIds.filter((id) => !busyWorkerIds.has(id))
+  return freeWorkers.length
+}
+
+// ── Service matching ──────────────────────────────────────────────────────────
+
+/**
+ * Match an AI-extracted service_type hint to an actual services row.
+ * Normalises: VIP vs standard, 3hr vs 8hr.
+ * Returns null if no active service matches.
+ */
+export async function findMatchingService(
+  serviceTypeHint: string
+): Promise<Service | null> {
+  const hint = serviceTypeHint.toLowerCase()
+
+  const isVip =
+    hint.includes('vip') ||
+    hint.includes('gold') ||
+    hint.includes('a-player') ||
+    hint.includes('ဂိုးရဲ့') // informal Myanmar
+  const is8hr =
+    hint.includes('8') ||
+    hint.includes('all day') ||
+    hint.includes('all-day') ||
+    hint.includes('တစ်နေ့တာ') ||
+    hint.includes('တနေ့တာ')
+
+  const tier: WorkerTier = isVip ? 'vip' : 'standard'
+  const duration = is8hr ? 8 : 3
+
+  const { data } = await supabaseAdmin
+    .from('services')
+    .select('*')
+    .eq('is_active', true)
+    .eq('tier', tier)
+    .eq('duration_hours', duration)
+    .limit(1)
+    .maybeSingle()
+
+  return data
+}
+
+// ── Active package lookup ─────────────────────────────────────────────────────
+
+/**
+ * Find an active prepaid package for a customer that matches the given service.
+ * Returns the soonest-expiring package, or null if the customer has no package.
+ */
+export async function findActivePackage(
+  customerId: string,
+  serviceId: string
+): Promise<CustomerPackage | null> {
+  const today = new Date().toISOString().split('T')[0]
+
+  const { data } = await supabaseAdmin
+    .from('customer_packages')
+    .select('*')
+    .eq('customer_id', customerId)
+    .eq('service_id', serviceId)
+    .eq('status', 'active')
+    .gt('remaining_sessions', 0)
+    .gte('expiry_date', today)
+    .order('expiry_date', { ascending: true })
+    .limit(1)
+    .maybeSingle()
+
+  return data
+}
+
+// ── Price calculation ─────────────────────────────────────────────────────────
+
+export function calculatePrice(opts: {
+  servicePrice: number      // base or weekend_price, after effectiveServicePrice()
+  dateCtx: DateContext
+  teamSize?: number
+  pkg?: CustomerPackage | null
+  addonsTotal?: number
+}): PriceBreakdown {
+  const { servicePrice, dateCtx, teamSize = 1, pkg, addonsTotal = 0 } = opts
+
+  let basePrice = servicePrice
+  let discount = 0
+  let packageSessionsLeft: number | undefined
+  let sessionLabel: string | undefined
+
+  // Package pricing overrides base price
+  if (pkg) {
+    const perSession = Math.round(pkg.total_amount / pkg.total_sessions)
+    discount = servicePrice - perSession
+    basePrice = perSession
+    packageSessionsLeft = pkg.remaining_sessions - 1 // after this booking
+    const usedAfter = pkg.used_sessions + 1
+    sessionLabel = `Package session ${usedAfter}/${pkg.total_sessions} — ${packageSessionsLeft} remaining`
+  }
+
+  // Team pricing: full price per worker (no headcount discount)
+  const teamTotal = basePrice * Math.max(1, teamSize)
+
+  const urgentFee = dateCtx.isSameDay ? URGENT_FEE : 0
+  // Holiday fee applies to BOTH public holidays AND weekends (CLAUDE.md §2.5 updated rule).
+  // Not doubled when both conditions are true — 10,000 charged once.
+  const holidayFee = (dateCtx.isHoliday || dateCtx.isWeekend) ? HOLIDAY_FEE : 0
+  const totalPrice = teamTotal + urgentFee + holidayFee + addonsTotal
+
+  return {
+    basePrice: teamTotal,
+    urgentFee,
+    holidayFee,
+    addonsTotal,
+    discount,
+    totalPrice,
+    packageSessionsLeft,
+    sessionLabel,
+  }
+}
+
+// ── Booking number ────────────────────────────────────────────────────────────
+
+/** Generate the next MA-YYYYMMDD-NNN booking number for a given date. */
+export async function generateBookingNumber(date: string): Promise<string> {
+  const ds = date.replace(/-/g, '') // '20260327'
+  const { count } = await supabaseAdmin
+    .from('bookings')
+    .select('id', { count: 'exact', head: true })
+    .like('booking_number', `MA-${ds}-%`)
+
+  const seq = String((count ?? 0) + 1).padStart(3, '0')
+  return `MA-${ds}-${seq}`
+}
+
+// ── Booking creation ──────────────────────────────────────────────────────────
+
+/**
+ * Create a booking from a confirmed PendingPayload:
+ * 1. INSERT with status='pending'
+ * 2. UPDATE to status='pending_assignment'
+ *
+ * Session deduction happens on COMPLETE (completeJobDetailAction), NOT here.
+ * Returns the final booking row.
+ */
+export async function createBooking(
+  customerId: string,
+  branch: Branch,
+  p: PendingPayload,
+  addonIds?: string[]
+): Promise<Booking> {
+  const bookingNumber = await generateBookingNumber(p.date)
+
+  const { data: booking, error } = await supabaseAdmin
+    .from('bookings')
+    .insert({
+      booking_number: bookingNumber,
+      customer_id: customerId,
+      service_id: p.serviceId,
+      branch,
+      service_date: p.date,
+      shift: p.shift,
+      team_size: p.teamSize,
+      status: 'pending',
+      base_price: p.basePrice,
+      addons_total: p.addonsTotal,
+      urgent_fee: p.urgentFee,
+      holiday_fee: p.holidayFee,
+      discount: p.discount,
+      total_price: p.totalPrice,
+      payment_status: 'pending_verification',
+      cancellation_fee: 0,
+      payment_method: p.packageId !== 'none' ? 'package' : 'prepaid',
+      package_id: p.packageId !== 'none' ? p.packageId : null,
+    })
+    .select()
+    .single()
+
+  if (error) throw new Error(`createBooking INSERT failed: ${error.message}`)
+
+  // Step 2 — move to pending_assignment
+  await supabaseAdmin
+    .from('bookings')
+    .update({ status: 'pending_assignment', updated_at: new Date().toISOString() })
+    .eq('id', booking.id)
+
+  if (addonIds?.length) {
+    try {
+      for (const addonId of addonIds) {
+        const { data: addonRow } = await supabaseAdmin
+          .from('addons')
+          .select('name, price')
+          .eq('id', addonId)
+          .maybeSingle()
+
+        if (!addonRow?.name) {
+          console.warn('[createBooking] addon not found, skipping junction row', addonId)
+          continue
+        }
+
+        const { error: jErr } = await supabaseAdmin.from('booking_addons').insert({
+          booking_id: booking.id,
+          addon_id: addonId,
+          addon_name: addonRow.name,
+          addon_price: Number(addonRow.price ?? 0),
+          quantity: 1,
+        })
+        if (jErr) {
+          console.error('[createBooking] booking_addons insert failed:', jErr.message)
+        }
+      }
+    } catch (e) {
+      console.error('[createBooking] booking_addons junction error:', e)
+    }
+  }
+
+  // NOTE: Sessions are deducted on COMPLETE (not on create) — see completeJobDetailAction.
+
+  await logRequestEvent(supabaseAdmin, {
+    request_id: booking?.id,
+    event_type: 'request_created',
+    actor_type: 'system',
+    source: 'booking_engine',
+    to_state: 'pending_assignment',
+    metadata: {
+      booking_number: bookingNumber,
+      service_id: p?.serviceId,
+      service_name: p?.serviceName,
+      customer_id: customerId,
+      branch,
+      date: p?.date,
+      shift: p?.shift,
+      tier: p?.tier,
+      team_size: p?.teamSize,
+      total_price: p?.totalPrice,
+      package_id: p?.packageId !== 'none' ? p?.packageId : null,
+    },
+  }).catch(err => console.error('[logRequestEvent] booking create failed:', err))
+
+  return { ...booking, status: 'pending_assignment' }
+}
+
+// ── Available workers (full list, for admin assignment UI) ────────────────────
+
+export interface AvailableWorker {
+  id: string
+  name: string
+  tier: WorkerTier
+  township: string | null
+  phone: string
+  employment_type: string
+  gender: 'female' | 'male'
+}
+
+/**
+ * Return workers who are:
+ *  - Correct tier for the service
+ *  - Active employment status
+ *  - On the correct branch
+ *  - Have declared availability for that date+shift
+ *  - NOT already offered/accepted on that date+shift
+ *  - Matching gender preference (optional — requires migration 20260326000001)
+ *
+ * Used by admin dashboard to populate the "Assign Worker" dropdown.
+ */
+export async function getAvailableWorkers(
+  date: string,
+  shift: 'morning' | 'noon' | 'full_day',
+  tier: WorkerTier,
+  branch: Branch,
+  gender?: 'female' | 'male'
+): Promise<AvailableWorker[]> {
+  const shiftForQuery: 'morning' | 'noon' = shift === 'full_day' ? 'morning' : shift
+  const d = new Date(date + 'T00:00:00')
+  const DOW_NAMES = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat']
+  const dayName = DOW_NAMES[d.getDay()]
+
+  // Monday of the target week
+  const daysToMon = d.getDay() === 0 ? -6 : 1 - d.getDay()
+  const mon = new Date(d)
+  mon.setDate(d.getDate() + daysToMon)
+  const weekStart = mon.toISOString().split('T')[0]
+
+  // Step 1: workers with schedule for that week/day/shift
+  const { data: schedules } = await supabaseAdmin
+    .from('worker_schedules')
+    .select('worker_id')
+    .eq('week_start', weekStart)
+    .contains('available_days', [dayName])
+    .contains('available_shifts', [shiftForQuery])
+
+  const scheduledIds = (schedules ?? []).map((s) => s.worker_id)
+  if (!scheduledIds.length) return []
+
+  // Step 2: filter by tier + branch + active (+ optional gender)
+  let workerQuery = supabaseAdmin
+    .from('workers')
+    .select('id, name, tier, township, phone, employment_type, gender')
+    .in('id', scheduledIds)
+    .eq('tier', tier)
+    .eq('branch', branch)
+    .eq('employment_status', 'active')
+
+  if (gender) {
+    workerQuery = workerQuery.eq('gender', gender)
+  }
+
+  const { data: eligible } = await workerQuery
+
+  const eligibleWorkers = (eligible ?? []) as AvailableWorker[]
+  const eligibleIds = eligibleWorkers.map((w) => w.id)
+  if (!eligibleIds.length) return []
+
+  // Step 3: exclude workers already offered/accepted on this date+shift
+  const { data: busyAssignments } = await supabaseAdmin
+    .from('booking_assignments')
+    .select('worker_id, booking:bookings!inner(service_date, shift, status)')
+    .in('worker_id', eligibleIds)
+    .in('assignment_status', ['offered', 'accepted'])
+
+  type BSnap = { service_date: string; shift: string; status: string }
+  const busyIds = new Set(
+    (busyAssignments ?? [])
+      .filter((a) => {
+        const raw = a.booking
+        const b: BSnap | null = Array.isArray(raw)
+          ? (raw[0] as BSnap) ?? null
+          : (raw as unknown as BSnap) ?? null
+        return b && b.service_date === date && b.shift === shiftForQuery &&
+          !['cancelled', 'completed'].includes(b.status)
+      })
+      .map((a) => a.worker_id)
+  )
+
+  return eligibleWorkers.filter((w) => !busyIds.has(w.id))
+}
+
+// ── Cancellation fee calculation ──────────────────────────────────────────────
+
+/**
+ * Calculate the cancellation fee per CLAUDE.md §6:
+ * - Same-day cancellation: ceil(base_price / duration_hours)  = first-hour rate
+ * - 1+ day ahead: 0 (free cancel)
+ */
+export function calcCancellationFee(
+  service: Pick<Service, 'base_price' | 'duration_hours'>,
+  serviceDate: string
+): number {
+  const today = new Date().toISOString().split('T')[0]
+  if (serviceDate !== today) return 0
+  return Math.ceil(service.base_price / service.duration_hours)
+}
+
+// ── Inquiry: fetch services + addons for price list ───────────────────────────
+
+export interface ServiceRow {
+  name: string
+  tier: WorkerTier
+  duration_hours: number
+  base_price: number
+  weekend_price: number | null
+}
+
+export interface AddonRow {
+  name: string
+  price: number
+}
+
+export async function fetchPricingData(): Promise<{
+  services: ServiceRow[]
+  addons: AddonRow[]
+}> {
+  const [{ data: services }, { data: addons }] = await Promise.all([
+    supabaseAdmin
+      .from('services')
+      .select('name, tier, duration_hours, base_price, weekend_price')
+      .eq('is_active', true)
+      .order('duration_hours')
+      .order('tier'),
+    supabaseAdmin.from('addons').select('name, price').order('price'),
+  ])
+
+  return {
+    services: (services ?? []) as ServiceRow[],
+    addons: (addons ?? []) as AddonRow[],
+  }
+}
+
+// ── Booking note helper ───────────────────────────────────────────────────────
+
+export async function addBookingNote(
+  bookingId: string,
+  author: 'system' | 'admin' | 'ai_agent',
+  content: string
+): Promise<void> {
+  await supabaseAdmin
+    .from('booking_notes')
+    .insert({ booking_id: bookingId, author, content })
+}

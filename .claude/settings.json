@@ -1,0 +1,42 @@
+{
+  "permissions": {
+    "defaultMode": "bypassPermissions",
+    "deny": [
+      "Bash(rm -rf /*)",
+      "Bash(rm -rf /)",
+      "Bash(sudo *)",
+      "Bash(git push --force origin main*)",
+      "Bash(git push --force origin master*)",
+      "Bash(git reset --hard origin/main*)",
+      "Bash(rm -rf app/*)",
+      "Bash(rm -rf lib/*)",
+      "Bash(rm -rf .git*)",
+      "Bash(rm CLAUDE.md*)",
+      "Bash(npx vercel --prod*)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "INPUT=$(cat); FILE=$(echo \"$INPUT\" | jq -r '.tool_input.file_path // empty'); if echo \"$FILE\" | grep -qE 'app/api/messenger/webhook|lib/booking-engine|lib/claude\\.ts|lib/messenger\\.ts|app/admin/pricing|middleware\\.ts|CLAUDE\\.md'; then echo 'CRITICAL FILE - verify PRESERVE compliance + webhook safety rules + audit log impact.' >&2; fi; exit 0"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cd \"$CLAUDE_PROJECT_DIR\" && (npx tsc --noEmit 2>&1 | tail -10 || true)"
+          }
+        ]
+      }
+    ]
+  }
+}

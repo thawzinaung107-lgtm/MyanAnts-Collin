@@ -1,0 +1,5 @@
+.spec/
+.claude/agents/
+.claude/rules/
+CLAUDE.md
+AGENTS.md
