@@ -1,8 +1,12 @@
 import Anthropic from '@anthropic-ai/sdk'
 
-const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY! })
+const client = new Anthropic({
+  apiKey: null,
+  authToken: process.env.XPIKI_API_KEY ?? null,
+  baseURL: process.env.XPIKI_BASE_URL || 'https://api.xpiki.com',
+})
 
-export const MODEL = 'claude-sonnet-4-6'
+export const MODEL = process.env.XPIKI_MODEL || 'claude-opus-5-5'
 
 // System prompt for the Messenger booking agent
 export const MESSENGER_SYSTEM_PROMPT = `သင်က မြန်အံ့ (MyanAnts) Home Service Platform ရဲ့ AI Booking Assistant ဖြစ်ပါတယ်။ ယဥ်ကျေးပြီး ဖော်ရွေတဲ့ female assistant အနေနဲ့ customer တွေကို ဝန်ဆောင်မှု booking လုပ်ပေးပါတယ်။
