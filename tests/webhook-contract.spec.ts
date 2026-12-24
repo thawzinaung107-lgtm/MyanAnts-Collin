@@ -1,10 +1,12 @@
 import { test, expect } from '@playwright/test';
+import { createHmac } from 'node:crypto';
+import { verifyMessengerSignature } from '../lib/messenger-signature';
 
 /**
  * Phase 4B - MyanAnts webhook contract tests
  *
  * Strategy: Mock-only contract verification.
- * - Signature verification: mocked (Phase 6 will add real HMAC tests)
+ * - Signature verification: real HMAC-SHA256 helper tests
  * - Supabase: mocked (production DB never touched in CI)
  * - Real environment: scripts/webhook-health-check.sh post-deploy
  *
@@ -15,7 +17,6 @@ import { test, expect } from '@playwright/test';
  * - Intent routing regression (other intent should fall back to AI chat)
  *
  * What this does NOT catch (intentional - Phase 6 scope):
- * - Real Facebook signature verification
  * - Real Supabase RLS policies
  * - Real Vercel edge runtime behavior
  */
@@ -31,6 +32,24 @@ test.describe('webhook contract - response timing', () => {
 
     const elapsed = Date.now() - start;
     expect(elapsed).toBeLessThan(2000);
+  });
+});
+
+test.describe('webhook contract - Messenger signature verification', () => {
+  const secret = 'contract-test-secret';
+  const payload = JSON.stringify({ object: 'page', entry: [] });
+  const validSignature = `sha256=${createHmac('sha256', secret).update(payload).digest('hex')}`;
+
+  test('accepts a valid raw-body signature', () => {
+    expect(verifyMessengerSignature(payload, validSignature, secret)).toBe(true);
+  });
+
+  test('rejects a tampered payload', () => {
+    expect(verifyMessengerSignature(`${payload} `, validSignature, secret)).toBe(false);
+  });
+
+  test('rejects a missing signature', () => {
+    expect(verifyMessengerSignature(payload, null, secret)).toBe(false);
   });
 });
 

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import type { MessengerWebhookBody, MessengerEvent, QuickReply } from '@/lib/messenger'
+import { verifyMessengerSignature } from '@/lib/messenger-signature'
 import {
   sendText,
   sendTextWithQuickReplies,
@@ -55,7 +56,27 @@ export async function GET(req: NextRequest) {
 // ── POST — receive messages ──────────────────────────────────────────────────
 
 export async function POST(req: NextRequest) {
-  const body: MessengerWebhookBody = await req.json()
+  const rawBody = await req.text()
+  const signature = req.headers.get('x-hub-signature-256')
+
+  if (!verifyMessengerSignature(rawBody, signature)) {
+    try {
+      await supabaseAdmin.from('webhook_error_log').insert({
+        error_message: 'Invalid or missing Messenger webhook signature',
+        error_stack: null,
+        event_data: {
+          signature_present: Boolean(signature),
+          body_length: rawBody.length,
+        },
+      })
+    } catch (err) {
+      console.error('[Messenger] Failed to log invalid webhook signature:', err)
+    }
+
+    return NextResponse.json({ error: 'Invalid signature' }, { status: 401 })
+  }
+
+  const body: MessengerWebhookBody = JSON.parse(rawBody)
 
   if (body.object !== 'page') {
     return NextResponse.json({ error: 'Not a page event' }, { status: 404 })
