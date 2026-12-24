@@ -127,8 +127,27 @@ export async function chat(
  * Extract structured booking intent from a customer message.
  * Returns null if the message is not a booking request.
  */
+function parseBookingIntentText(text: string): BookingIntent | null {
+  // Keep only the outermost JSON object so thinking text, fences, or a short
+  // explanatory sentence cannot make an otherwise valid response unparseable.
+  const unfenced = text.replace(/```(?:json)?\s*/gi, '').replace(/```/g, '').trim()
+  const firstObject = unfenced.indexOf('{')
+  const lastObject = unfenced.lastIndexOf('}')
+  if (firstObject < 0 || lastObject <= firstObject) return null
+
+  try {
+    return JSON.parse(unfenced.slice(firstObject, lastObject + 1)) as BookingIntent
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Extract structured booking intent from a customer message.
+ * Returns null if the message is not a booking request.
+ */
 export async function extractBookingIntent(userMessage: string): Promise<BookingIntent | null> {
-  const response = await client.messages.create({
+  const extractionRequest = {
     model: MODEL,
     max_tokens: 256,
     system:
@@ -137,7 +156,7 @@ All dates MUST be in this year. "မနက်ဖြန်" means tomorrow from c
 Extract booking/rebook/other intent from the customer message. Identify rebook intent for keywords like ထပ်ခေါ်ချင်, ပုံမှန်အတိုင်း, အရင်လိုပဲ, ပြန်ခေါ်, repeat, re-book. job_apply intent keywords: အလုပ်လျှောက်, ဝန်ထမ်းခေါ်, cleaning job, အလုပ်ရှိလား, part-time လုပ်, apply, CV ပို့, အလုပ်ခေါ်. status_check intent keywords: booking စစ်, status, ဘယ်အဆင့်, ဘာဖြစ်နေလဲ, order စစ်, ငါ့ booking, ဘယ်တော့လာမလဲ. If any required booking fields are missing, write a short natural Myanmar clarifying question in clarifying_question. Extract township, bus_stop (nearest bus stop), and address separately. Respond with valid JSON only.`,
     messages: [
       {
-        role: 'user',
+        role: 'user' as const,
         content: `Customer message: "${userMessage}"
 
 Respond with JSON:
@@ -155,18 +174,22 @@ Respond with JSON:
 }`,
       },
     ],
-  })
-
-  const block = response.content[0]
-  if (block.type !== 'text') return null
-
-  try {
-    // Strip markdown code fences Claude sometimes adds
-    const clean = block.text.replace(/```json\n?/g, '').replace(/```\n?/g, '').trim()
-    return JSON.parse(clean) as BookingIntent
-  } catch {
-    return null
   }
+
+  const getIntent = async (temperature?: number): Promise<BookingIntent | null> => {
+    const response = await client.messages.create({ ...extractionRequest, temperature })
+    const text = response.content
+      .filter((block) => block.type === 'text')
+      .map((block) => block.text)
+      .join('\n')
+    return parseBookingIntentText(text)
+  }
+
+  const parsed = await getIntent()
+  if (parsed) return parsed
+
+  // Retry once deterministically when the provider returns non-JSON text.
+  return getIntent(0)
 }
 
 /**
