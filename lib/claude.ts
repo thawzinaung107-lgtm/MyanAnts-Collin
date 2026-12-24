@@ -1,10 +1,15 @@
 import Anthropic from '@anthropic-ai/sdk'
+import OpenAI from 'openai'
 
 const client = new Anthropic({
   apiKey: null,
   authToken: process.env.XPIKI_API_KEY ?? null,
   baseURL: process.env.XPIKI_BASE_URL || 'https://api.xpiki.com',
 })
+
+const openaiClient = process.env.OPENAI_API_KEY
+  ? new OpenAI({ apiKey: process.env.OPENAI_API_KEY })
+  : null
 
 export const MODEL = process.env.XPIKI_MODEL || 'claude-opus-5-5'
 
@@ -123,13 +128,8 @@ export async function chat(
   return block.text
 }
 
-/**
- * Extract structured booking intent from a customer message.
- * Returns null if the message is not a booking request.
- */
 function parseBookingIntentText(text: string): BookingIntent | null {
-  // Keep only the outermost JSON object so thinking text, fences, or a short
-  // explanatory sentence cannot make an otherwise valid response unparseable.
+  // Keep only the outermost JSON object so fences or surrounding prose do not break parsing.
   const unfenced = text.replace(/```(?:json)?\s*/gi, '').replace(/```/g, '').trim()
   const firstObject = unfenced.indexOf('{')
   const lastObject = unfenced.lastIndexOf('}')
@@ -142,22 +142,12 @@ function parseBookingIntentText(text: string): BookingIntent | null {
   }
 }
 
-/**
- * Extract structured booking intent from a customer message.
- * Returns null if the message is not a booking request.
- */
-export async function extractBookingIntent(userMessage: string): Promise<BookingIntent | null> {
-  const extractionRequest = {
-    model: MODEL,
-    max_tokens: 256,
-    system:
-      `Current date: ${new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Yangon' })}
+const INTENT_EXTRACTION_SYSTEM_PROMPT = `Current date: ${new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Yangon' })}
 All dates MUST be in this year. "မနက်ဖြန်" means tomorrow from current date. "ဒီအပတ်" means this week. NEVER use 2025.
-Extract booking/rebook/other intent from the customer message. Identify rebook intent for keywords like ထပ်ခေါ်ချင်, ပုံမှန်အတိုင်း, အရင်လိုပဲ, ပြန်ခေါ်, repeat, re-book. job_apply intent keywords: အလုပ်လျှောက်, ဝန်ထမ်းခေါ်, cleaning job, အလုပ်ရှိလား, part-time လုပ်, apply, CV ပို့, အလုပ်ခေါ်. status_check intent keywords: booking စစ်, status, ဘယ်အဆင့်, ဘာဖြစ်နေလဲ, order စစ်, ငါ့ booking, ဘယ်တော့လာမလဲ. If any required booking fields are missing, write a short natural Myanmar clarifying question in clarifying_question. Extract township, bus_stop (nearest bus stop), and address separately. Respond with valid JSON only.`,
-    messages: [
-      {
-        role: 'user' as const,
-        content: `Customer message: "${userMessage}"
+Extract booking/rebook/other intent from the customer message. Identify rebook intent for keywords like ထပ်ခေါ်ချင်, ပုံမှန်အတိုင်း, အရင်လိုပဲ, ပြန်ခေါ်, repeat, re-book. job_apply intent keywords: အလုပ်လျှောက်, ဝန်ထမ်းခေါ်, cleaning job, အလုပ်ရှိလား, part-time လုပ်, apply, CV ပို့, အလုပ်ခေါ်. status_check intent keywords: booking စစ်, status, ဘယ်အဆင့်, ဘာဖြစ်နေလဲ, order စစ်, ငါ့ booking, ဘယ်တော့လာမလဲ. If any required booking fields are missing, write a short natural Myanmar clarifying question in clarifying_question. Extract township, bus_stop (nearest bus stop), and address separately. Respond with valid JSON only.`
+
+function intentExtractionUserPrompt(userMessage: string): string {
+  return `Customer message: "${userMessage}"
 
 Respond with JSON:
 {
@@ -171,9 +161,54 @@ Respond with JSON:
   "team_size": 1 | 2 | null,
   "clarifying_question": "Myanmar language question for missing fields, or null if all fields present",
   "confidence": 0.0 to 1.0
-}`,
+}`
+}
+
+const OPENAI_INTENT_SCHEMA = {
+  type: 'json_schema' as const,
+  json_schema: {
+    name: 'booking_intent',
+    strict: true,
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        intent: {
+          type: 'string',
+          enum: ['booking', 'rebook', 'inquiry', 'job_apply', 'status_check', 'cancellation', 'complaint', 'other'],
+        },
+        service_type: { type: ['string', 'null'] },
+        date: { type: ['string', 'null'] },
+        shift: { type: ['string', 'null'] },
+        township: { type: ['string', 'null'] },
+        bus_stop: { type: ['string', 'null'] },
+        address: { type: ['string', 'null'] },
+        team_size: { type: ['integer', 'null'] },
+        clarifying_question: { type: ['string', 'null'] },
+        confidence: { type: 'number' },
       },
-    ],
+      required: [
+        'intent',
+        'service_type',
+        'date',
+        'shift',
+        'township',
+        'bus_stop',
+        'address',
+        'team_size',
+        'clarifying_question',
+        'confidence',
+      ],
+    },
+  },
+}
+
+async function extractBookingIntentWithXpiki(userMessage: string): Promise<BookingIntent | null> {
+  const extractionRequest = {
+    model: MODEL,
+    max_tokens: 256,
+    system: INTENT_EXTRACTION_SYSTEM_PROMPT,
+    messages: [{ role: 'user' as const, content: intentExtractionUserPrompt(userMessage) }],
   }
 
   const getIntent = async (temperature?: number): Promise<BookingIntent | null> => {
@@ -188,10 +223,40 @@ Respond with JSON:
   const parsed = await getIntent()
   if (parsed) return parsed
 
-  // Retry once deterministically when the provider returns non-JSON text.
   return getIntent(0)
 }
 
+async function extractBookingIntentWithOpenAI(userMessage: string): Promise<BookingIntent | null> {
+  if (!openaiClient) throw new Error('OPENAI_API_KEY is missing or empty')
+
+  const response = await openaiClient.chat.completions.create({
+    model: process.env.OPENAI_MODEL || 'gpt-5.6-sol',
+    max_completion_tokens: 256,
+    response_format: OPENAI_INTENT_SCHEMA,
+    messages: [
+      { role: 'system', content: INTENT_EXTRACTION_SYSTEM_PROMPT },
+      { role: 'user', content: intentExtractionUserPrompt(userMessage) },
+    ],
+  })
+
+  const content = response.choices[0]?.message?.content
+  if (!content) throw new Error('OpenAI API returned an empty intent response')
+  const parsed = parseBookingIntentText(content)
+  if (!parsed) throw new Error('OpenAI API returned invalid intent JSON')
+  return parsed
+}
+
+/**
+ * Extract structured booking intent from a customer message.
+ * OpenAI is primary; Xpiki remains the fallback route.
+ */
+export async function extractBookingIntent(userMessage: string): Promise<BookingIntent | null> {
+  try {
+    return await extractBookingIntentWithOpenAI(userMessage)
+  } catch {
+    return extractBookingIntentWithXpiki(userMessage)
+  }
+}
 /**
  * Extract booking intent using full conversation history for context.
  * Builds a single summarised prompt from recent messages then calls
