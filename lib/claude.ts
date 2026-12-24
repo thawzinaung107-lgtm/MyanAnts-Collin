@@ -123,9 +123,14 @@ export async function chat(
     messages,
   })
 
-  const block = response.content[0]
-  if (block.type !== 'text') throw new Error('Unexpected response type from Claude')
-  return block.text
+  const text = response.content
+    .filter((block) => block.type === 'text')
+    .map((block) => block.text)
+    .join('\n')
+
+  if (text) return text
+
+  return 'ခဏစောင့်ပေးပါနော်ရှင်၊ ကျွန်မတို့ team ကနေ ပြန်ဆက်သွယ်ပေးပါမယ်ရှင်။'
 }
 
 function parseBookingIntentText(text: string): BookingIntent | null {
