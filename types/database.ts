@@ -18,7 +18,7 @@ export type BookingStatus =
   | 'cancelled'
 export type AssignmentStatus = 'offered' | 'accepted' | 'rejected' | 'completed' | 'no_show'
 export type PackageStatus = 'active' | 'expired' | 'fully_used'
-export type MessageChannel = 'messenger' | 'viber' | 'sms'
+export type MessageChannel = 'messenger' | 'viber' | 'telegram' | 'sms'
 export type MessageDirection = 'inbound' | 'outbound'
 export type MessageType = 'text' | 'quick_reply' | 'template' | 'attachment'
 export type NoteAuthor = 'system' | 'admin' | 'ai_agent'
