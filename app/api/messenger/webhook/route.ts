@@ -139,15 +139,38 @@ async function getOrCreateServiceRequest(psid: string, recipientId: string) {
   return created
 }
 
-function buildServiceQuickReplies(teamSize = 1): QuickReply[] {
+async function buildServiceQuickReplies(teamSize = 1): Promise<QuickReply[]> {
+  const { data, error } = await supabaseAdmin
+    .from('services')
+    .select('duration_hours, tier, base_price')
+    .eq('is_active', true)
+
+  if (error) {
+    console.error('[Messenger] Failed to load service prices for quick replies:', error.message)
+  }
+
+  const findPrice = (durationHours: number, tier: 'standard' | 'vip', fallback: number) =>
+    Number(
+      data?.find(
+        (service) => service?.duration_hours === durationHours && service?.tier === tier
+      )?.base_price ?? fallback
+    )
+
+  // Approved active-price fallbacks keep the menu usable if the pricing lookup fails.
+  const prices = {
+    standard3hr: findPrice(3, 'standard', 50000),
+    vip3hr: findPrice(3, 'vip', 75000),
+    standard8hr: findPrice(8, 'standard', 110000),
+    vip8hr: findPrice(8, 'vip', 160000),
+  }
   const mkTitle = (label: string, basePrice: number) =>
     `${label} ${(basePrice * teamSize).toLocaleString('en-US')}`
 
   return [
-    { content_type: 'text', title: mkTitle('3hr Std', 45000), payload: 'SELECT_SERVICE|3hr standard' },
-    { content_type: 'text', title: mkTitle('3hr VIP', 65000), payload: 'SELECT_SERVICE|3hr vip' },
-    { content_type: 'text', title: mkTitle('8hr Std', 100000), payload: 'SELECT_SERVICE|8hr standard' },
-    { content_type: 'text', title: mkTitle('8hr VIP', 140000), payload: 'SELECT_SERVICE|8hr vip' },
+    { content_type: 'text', title: mkTitle('3hr Std', prices.standard3hr), payload: 'SELECT_SERVICE|3hr standard' },
+    { content_type: 'text', title: mkTitle('3hr VIP', prices.vip3hr), payload: 'SELECT_SERVICE|3hr vip' },
+    { content_type: 'text', title: mkTitle('8hr Std', prices.standard8hr), payload: 'SELECT_SERVICE|8hr standard' },
+    { content_type: 'text', title: mkTitle('8hr VIP', prices.vip8hr), payload: 'SELECT_SERVICE|8hr vip' },
   ]
 }
 
@@ -503,7 +526,7 @@ async function handleQuickReplyPayload(
     return {
       text: 'ဘယ်ဝန်ဆောင်မှု လိုချင်ပါသလဲ?',
       quickReplies: [
-        ...buildServiceQuickReplies(1),
+        ...(await buildServiceQuickReplies(1)),
         { content_type: 'text' as const, title: '2 ယောက်နဲ့အထက်', payload: 'TEAM_MULTI' },
       ],
     }
@@ -696,7 +719,7 @@ async function handleQuickReplyPayload(
     }
     return {
       text: `${parsedTeamSize} ယောက်အတွက် ဝန်ဆောင်မှု ရွေးပါရှင်`,
-      quickReplies: buildServiceQuickReplies(parsedTeamSize),
+      quickReplies: await buildServiceQuickReplies(parsedTeamSize),
     }
   }
 
@@ -797,7 +820,7 @@ async function handleQuickReplyPayload(
     if (payload === 'EDIT_SVC') {
       const { service_type, team_size, ...rest } = existingFields
       if (serviceRequest?.id) { await supabaseAdmin.from('service_requests').update({ collected_fields_json: rest, updated_at: new Date().toISOString() }).eq('id', serviceRequest.id) }
-      return { text: 'ဘယ် ဝန်ဆောင်မှု အမျိုးအစား ချင်ပါသလဲရှင်?', quickReplies: [...buildServiceQuickReplies(1), { content_type: 'text', title: '2 ယောက်နဲ့အထက်', payload: 'TEAM_MULTI' }] }
+      return { text: 'ဘယ် ဝန်ဆောင်မှု အမျိုးအစား ချင်ပါသလဲရှင်?', quickReplies: [...(await buildServiceQuickReplies(1)), { content_type: 'text', title: '2 ယောက်နဲ့အထက်', payload: 'TEAM_MULTI' }] }
     }
   }
 
@@ -1065,7 +1088,7 @@ async function handleBookingIntent(
       return {
         text: 'ဘယ် ဝန်ဆောင်မှု အမျိုးအစား ချင်ပါသလဲရှင်?',
         quickReplies: [
-          ...buildServiceQuickReplies(effectiveTeamSize),
+          ...(await buildServiceQuickReplies(effectiveTeamSize)),
           { content_type: 'text', title: '2 ယောက်နဲ့အထက်', payload: 'TEAM_MULTI' },
         ],
       }
@@ -1096,7 +1119,7 @@ async function handleBookingIntent(
     const dateCtx = await getDateContext(effectiveDate)
     let suffix = ''
     if (isSameDay) suffix += '\n(Urgent fee 10,000 ks ပါမယ်နော်)'
-    if (is8hr && (dateCtx?.isWeekend || dateCtx?.isHoliday)) suffix += '\n(Weekend rate 120,000 ks)'
+    if (is8hr && (dateCtx?.isWeekend || dateCtx?.isHoliday)) suffix += '\n(Weekend rate 135,000 ks)'
 
     if (serviceRequest?.id) {
       await supabaseAdmin.from('service_requests').update({ collected_fields_json: { ...existingFields, date: effectiveDate, date_confirmed: false }, updated_at: new Date().toISOString() }).eq('id', serviceRequest.id)

@@ -16,7 +16,7 @@ INSERT INTO services (id, service_type_id, name, duration_hours, tier, base_pric
     '3hr Standard Cleaning',
     3,
     'standard',
-    45000,
+    50000,
     NULL,   -- same price on weekends for 3hr
     true
   )
@@ -30,13 +30,13 @@ INSERT INTO services (id, service_type_id, name, duration_hours, tier, base_pric
     '3hr VIP Cleaning (Gold Standard)',
     3,
     'vip',
-    65000,
+    75000,
     NULL,   -- same price on weekends for 3hr
     true
   )
 ON CONFLICT DO NOTHING;
 
--- 3. 8hr Standard — weekday base_price=100,000 / weekend_price=120,000
+-- 3. 8hr Standard — weekday base_price=110,000 / weekend_price=135,000
 --    One row covers both. Booking logic picks base_price (Mon–Fri) or weekend_price (Sat/Sun/holiday).
 INSERT INTO services (id, service_type_id, name, duration_hours, tier, base_price, weekend_price, is_active) VALUES
   (
@@ -45,8 +45,8 @@ INSERT INTO services (id, service_type_id, name, duration_hours, tier, base_pric
     '8hr Standard Cleaning',
     8,
     'standard',
-    100000,
-    120000,
+    110000,
+    135000,
     true
   )
 ON CONFLICT DO NOTHING;
@@ -59,8 +59,8 @@ INSERT INTO services (id, service_type_id, name, duration_hours, tier, base_pric
     '8hr VIP Cleaning (Gold Standard)',
     8,
     'vip',
-    140000,
-    140000,
+    160000,
+    160000,
     true
   )
 ON CONFLICT DO NOTHING;

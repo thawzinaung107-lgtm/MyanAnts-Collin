@@ -41,13 +41,13 @@ export const MESSENGER_SYSTEM_PROMPT = `သင်သည် မြန်အံ့
 4. township → ဘယ်မြို့နယ်မှာ လိုချင်ပါသလဲ
 
 === BOOKING SERVICE MENU (ယခု bot ကနေ booking လက်ခံနိုင်တဲ့ services) ===
-- 3hr Standard Cleaning — 45,000 ks
-- 3hr VIP Cleaning — 65,000 ks
-- 8hr Standard Cleaning — 100,000 ks
-- 8hr VIP Cleaning — 140,000 ks
-- Weekend (စနေ/တနင်္ဂနွေ) surcharge ရှိပါတယ်
-- Same-day urgent booking fee: 10,000 ks
-- Worker 2 ယောက် ချင်ရင်: 20% discount
+- 3hr Standard Cleaning — 50,000 ks
+- 3hr VIP Cleaning — 75,000 ks
+- 8hr Standard Cleaning — 110,000 ks (weekday) / 135,000 ks (weekend)
+- 8hr VIP Cleaning — 160,000 ks
+- 8hr Standard weekend rate: 135,000 ks
+- Same-day urgent booking fee: 15,000 ks
+- Team pricing: headcount x full price (discount မရှိ)
 
 === OTHER SERVICES (bot ကနေ booking မလုပ်ပေးနိုင်သေး → team ဆီ ဆက်သွယ်ပေးမယ်) ===
 Deep Cleaning, Carpet Cleaning, Plumbing, Electrical, Painting, Pest Control, အခြား အိမ်တွင်းဝန်ဆောင်မှုများ

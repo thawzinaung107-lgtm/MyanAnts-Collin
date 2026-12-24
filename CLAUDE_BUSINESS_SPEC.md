@@ -43,21 +43,21 @@
 
 | Service | Duration | Price (MMK) | Notes |
 |---------|----------|-------------|-------|
-| Standard Cleaning | 3 hr | 45,000 | B-Player / Certified Partner |
-| VIP Cleaning (Gold Standard) | 3 hr | 65,000 | A-Player / Gold Partner. "Gold Standard Promise" included |
-| All-Day Standard (Weekday) | 8 hr | 100,000 | Mon–Fri only |
-| All-Day Standard (Weekend/Peak) | 8 hr | 120,000 | Sat, Sun, public holidays |
-| All-Day VIP (Gold Standard) | 8 hr | 140,000 | A-Player / Gold Partner exclusive |
+| Standard Cleaning | 3 hr | 50,000 | B-Player / Certified Partner |
+| VIP Cleaning (Gold Standard) | 3 hr | 75,000 | A-Player / Gold Partner. "Gold Standard Promise" included |
+| All-Day Standard (Weekday) | 8 hr | 110,000 | Mon–Fri only |
+| All-Day Standard (Weekend/Peak) | 8 hr | 135,000 | Sat, Sun, public holidays |
+| All-Day VIP (Gold Standard) | 8 hr | 160,000 | A-Player / Gold Partner exclusive |
 
-### 2.2 Team Services (အဖွဲ့လိုက်) — 2nd person gets 20% discount
+### 2.2 Team Services (အဖွဲ့လိုက်) — headcount × full price (discount မရှိ)
 
 | Service | Duration | Price (MMK) | Breakdown |
 |---------|----------|-------------|-----------|
-| 2-Person Standard | 3 hr | 81,000 | 45,000 + 36,000 |
-| 2-Person VIP | 3 hr | 117,000 | 65,000 + 52,000 |
-| 2-Person All-Day Standard (Weekday) | 8 hr | 180,000 | 100,000 + 80,000 |
-| 2-Person All-Day Standard (Weekend) | 8 hr | 216,000 | 120,000 + 96,000 |
-| 2-Person All-Day VIP | 8 hr | 252,000 | 140,000 + 112,000 |
+| 2-Person Standard | 3 hr | 100,000 | 50,000 + 50,000 |
+| 2-Person VIP | 3 hr | 150,000 | 75,000 + 75,000 |
+| 2-Person All-Day Standard (Weekday) | 8 hr | 220,000 | 110,000 + 110,000 |
+| 2-Person All-Day Standard (Weekend) | 8 hr | 270,000 | 135,000 + 135,000 |
+| 2-Person All-Day VIP | 8 hr | 320,000 | 160,000 + 160,000 |
 
 ### 2.3 Prepaid Packages (ကြိုတင်ငွေပေးချေ)
 
@@ -90,7 +90,7 @@
 - **Public Holiday (any day of week):** use `weekend_price` + **10,000 ကျပ် holiday fee**
 - **Weekend + Holiday overlap** (e.g., holiday falls on Saturday): `weekend_price` + **10,000 ကျပ် ONCE** (not doubled; holiday label takes priority)
 - **Same-day / Urgent booking:** +**10,000 ကျပ်** additional (stacks on top of any weekend/holiday fee)
-- **Team pricing (1–4 workers):** Worker 1 = full service price. Workers 2–4 = 80% each (20% off). Formula: `service_price + (worker_count − 1) × (service_price × 80%)`
+- **Team pricing (1–4 workers):** Every worker uses the full service price. Formula: `service_price × worker_count`
 - **Package customers** typically book in advance (regular/recurring)
 - **Cancellation fee:** first hour rate — Standard 15,000 / VIP 22,000 (same-day cancellations only)
 

@@ -116,7 +116,7 @@ export default function EditPriceModal({ isOpen, onClose, onSuccess, entity }: P
                 value={newPrice}
                 onChange={(e) => setNewPrice(e.target.value)}
                 className="mt-1 w-full rounded-lg border border-zinc-200 px-3 py-2 text-sm text-zinc-900 focus:outline-none focus:ring-2 focus:ring-zinc-300"
-                placeholder="45000"
+                placeholder="50000"
               />
             </div>
 
