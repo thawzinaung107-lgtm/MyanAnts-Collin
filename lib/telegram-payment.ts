@@ -4,9 +4,13 @@ import { supabaseAdmin } from '@/lib/supabase'
 import { downloadTelegramImage, type TelegramInlineKeyboardMarkup } from '@/lib/telegram'
 import { PAYMENT_CHOICES, PAYMENT_DETAILS, type PaymentChoice } from '@/lib/payment-info'
 import { SLIP_BUCKET } from '@/lib/payment-slips'
+import { serviceKeyboard } from '@/lib/telegram-fallback'
 
 const LIMIT = 5 * 1024 * 1024
-const IMAGE_PROMPT = 'ငွေလွှဲပြီးရင် ငွေလွှဲပြေစာ Screenshot ကို ဓာတ်ပုံ သို့မဟုတ် JPG/PNG/WebP ဖိုင် (5 MB အထိ) အဖြစ် ပို့ပေးပါရှင်။'
+const IMAGE_PROMPT = 'ငွေလွှဲပြေစာ Screenshot လေး ဒီမှာ ပို့ပေးပါရှင်'
+const INVALID_IMAGE = 'JPG/PNG/WebP ပုံ (5 MB အထိ) နဲ့ ပြန်ပို့ပေးပါနော်။'
+const SLIP_ERROR = 'ပြေစာ မသိမ်းနိုင်သေးပါဘူးရှင်။ ' + INVALID_IMAGE
+const STALE_SLIP = 'ဒီရွေးချယ်မှုကို အသုံးပြုလို့ မရတော့ပါဘူးရှင်။ ပြေစာလက်ခံရရှိကြောင်း စာမရသေးရင် ပြေစာကို ပြန်ပို့ပေးပါနော်။'
 const RECEIVED = 'လက်ခံရရှိပါပြီ၊ စစ်ဆေးပြီး အတည်ပြုပေးပါမယ်ရှင်။'
 const CASH = 'ငွေသားဖြင့် ဝန်ထမ်းလာမှ ပေးပါရှင်။ ပြေစာပို့ရန် မလိုပါဘူးရှင်။'
 const STALE = 'ဒီ Booking အတွက် ငွေပေးချေနည်း ရွေးလို့မရတော့ပါဘူးရှင်။'
@@ -53,6 +57,7 @@ function updatePending(row: Pending, values: { telegram_payment_method?: Payment
 }
 
 export async function choosePayment(chatId: string, payload: string): Promise<PaymentReply> {
+  if (payload.startsWith('TG_PAY|slip|')) return selectSlipBooking(chatId, payload)
   const [, choice, id, ...extra] = payload.split('|')
   const method = PAYMENT_CHOICES.find(value => value === choice)
   if (!/^\d+$/.test(chatId) || !method || !id || !/^[\w-]+$/.test(id) || extra.length) return { text: STALE }
@@ -88,7 +93,8 @@ async function storeSlip(row: Pending, fileId: string) {
   if (uploaded.error) throw new Error('Slip upload failed')
 
   const { data, error } = await updatePending(row, { payment_slip_path: path })
-    .eq('telegram_payment_method', row?.telegram_payment_method).select('id').maybeSingle()
+    .eq('telegram_payment_method', row?.telegram_payment_method).eq('total_price', row?.total_price)
+    .select('id').maybeSingle()
   if (error || !data?.id) {
     // A competing upload, method change or ops confirmation may have won.
     const removed = await bucket.remove([path])
@@ -105,15 +111,82 @@ async function storeSlip(row: Pending, fileId: string) {
   return true
 }
 
+function acceptsSlip(row: Pending) {
+  return row?.telegram_payment_method && row?.telegram_payment_method !== 'Cash' && !row?.payment_slip_path
+}
+
+async function attachSlip(row: Pending, fileId: string): Promise<PaymentReply> {
+  const stored = await storeSlip(row, fileId)
+  return { text: stored ? RECEIVED : INVALID_IMAGE, relatedBookingId: row?.id }
+}
+
+// A button may reach another server instance. Store only a temporary attachment
+// reference, separate from inbound update IDs, and keep file IDs out of buttons.
+const SLIP_CHOICE = 'telegram_slip_choice'
+const CHOICE_TTL = 24 * 60 * 60 * 1000
+
+function removeSlipChoices(chatId: string) {
+  return supabaseAdmin.from('external_messages').delete()
+    .eq('channel', 'telegram').eq('message_type', SLIP_CHOICE).eq('sender_handle', chatId)
+}
+
+async function askSlipBooking(chatId: string, fileId: string, rows: Pending[]): Promise<PaymentReply> {
+  const expired = await removeSlipChoices(chatId).lt('created_at', new Date(Date.now() - CHOICE_TTL).toISOString())
+  if (expired.error) console.error('[Telegram] Expired slip choice cleanup failed')
+  const token = randomUUID()
+  const options = rows.map(row => ({
+    id: row?.id, amount: row?.total_price, method: row?.telegram_payment_method,
+  }))
+  const { error } = await supabaseAdmin.from('external_messages').insert({
+    channel: 'telegram', direction: 'inbound', sender_handle: chatId, message_type: SLIP_CHOICE,
+    external_message_id: `slip:${token}`, received_at: new Date().toISOString(),
+    text_body: JSON.stringify({ fileId, options }),
+  })
+  if (error) throw new Error('Could not save slip choices')
+  return {
+    text: 'ဒီငွေလွှဲပြေစာက ဘယ် Booking အတွက်လဲရှင်?',
+    markup: { inline_keyboard: rows.map((row, index) => [{
+      text: `#${row?.booking_number} · ${row?.total_price.toLocaleString('en-US')} ကျပ်`,
+      callback_data: `TG_PAY|slip|${token}|${index}`,
+    }]) },
+  }
+}
+
+async function selectSlipBooking(chatId: string, payload: string): Promise<PaymentReply> {
+  const match = payload.match(/^TG_PAY\|slip\|([a-f0-9-]{36})\|(\d{1,4})$/)
+  if (!/^\d+$/.test(chatId) || !match) return { text: STALE_SLIP }
+  try {
+    // Consume this chat's temporary reference atomically, even if two buttons
+    // are tapped together. The original Telegram message is never removed.
+    const { data, error } = await removeSlipChoices(chatId)
+      .eq('external_message_id', `slip:${match[1]}`).select('text_body,created_at').maybeSingle()
+    if (error) throw new Error('Could not claim slip')
+    if (!data?.text_body || !(Date.parse(data?.created_at) > Date.now() - CHOICE_TTL)) return { text: STALE_SLIP }
+    const { fileId, options } = JSON.parse(data?.text_body)
+    const option = options?.[Number(match[2])]
+    if (!option?.id || !fileId) return { text: STALE_SLIP }
+    const [row] = await pendingPayments(chatId, option.id)
+    if (!row || row?.id !== option.id || !acceptsSlip(row) ||
+        row?.total_price !== option.amount || row?.telegram_payment_method !== option.method) return { text: STALE_SLIP }
+    return await attachSlip(row, fileId)
+  } catch {
+    console.error('[Telegram] Slip selection failed')
+    return { text: SLIP_ERROR }
+  }
+}
+
 export async function receiveSlip(chatId: string, message: SlipMessage): Promise<PaymentReply | null> {
   if (!/^\d+$/.test(chatId) || (message.from?.id !== undefined && String(message.from.id) !== chatId)) return null
   try {
     const rows = await pendingPayments(chatId)
-    if (!rows.length) return null
-    const reference = message.reply_to_message?.text?.match(/Booking #([\w-]+)/)?.[1] ??
+    if (!rows.length) return { text: 'ငွေပေးချေမှု စောင့်နေတဲ့ Booking မရှိသေးပါရှင်', markup: serviceKeyboard() }
+    const reference = message.reply_to_message?.text?.match(/Booking #([\w-]+)/i)?.[1] ??
       message.caption?.match(/\bMA-[\w-]+/i)?.[0]
-    const row = reference ? rows.find(r => r?.booking_number === reference) : rows.length === 1 ? rows[0] : null
-    if (!row) return { text: 'သက်ဆိုင်ရာ Booking နံပါတ်ပါတဲ့ ငွေပေးချေမှုစာကို Reply လုပ်ပြီး ပြေစာပို့ပေးပါရှင်။' }
+    const eligible = rows.filter(acceptsSlip)
+    // Never silently redirect a reply to a different booking.
+    const referenced = reference ? rows.find(r => r?.booking_number === reference.toUpperCase()) : undefined
+    if (reference && !referenced) return { text: 'ဒီ Booking အတွက် ငွေပေးချေမှု စောင့်မနေတော့ပါဘူးရှင်။' }
+    const row = referenced ?? eligible[0] ?? rows.find(r => !r?.payment_slip_path && !r?.telegram_payment_method) ?? rows[0]
     const relatedBookingId = row?.id
     if (row?.payment_slip_path) return { text: RECEIVED, relatedBookingId }
     if (!row?.telegram_payment_method) return {
@@ -125,12 +198,12 @@ export async function receiveSlip(chatId: string, message: SlipMessage): Promise
     const file = doc ?? message.photo?.slice().sort((a, b) => b.width * b.height - a.width * a.height)[0]
     if (!file?.file_id || (file.file_size ?? 0) > LIMIT ||
         (doc?.mime_type && !['image/jpeg', 'image/png', 'image/webp', 'application/octet-stream'].includes(doc.mime_type))) {
-      return { text: IMAGE_PROMPT, relatedBookingId }
+      return { text: INVALID_IMAGE }
     }
-    const stored = await storeSlip(row, file.file_id)
-    return { text: stored ? RECEIVED : IMAGE_PROMPT, relatedBookingId }
+    if (!referenced && eligible.length > 1) return await askSlipBooking(chatId, file.file_id, eligible)
+    return await attachSlip(row, file.file_id)
   } catch {
     console.error('[Telegram] Slip processing failed')
-    return { text: 'ပြေစာ မသိမ်းနိုင်သေးပါဘူးရှင်။ JPG/PNG/WebP ပုံ (5 MB အထိ) နဲ့ ပြန်ပို့ပေးပါနော်။' }
+    return { text: SLIP_ERROR }
   }
 }
