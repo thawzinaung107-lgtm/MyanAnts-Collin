@@ -1,5 +1,4 @@
 import { supabaseAdmin } from '@/lib/supabase'
-import { PAYMENT_INFO_LINES } from '@/lib/payment-info'
 import {
   calculatePrice,
   countAvailableWorkers,
@@ -272,7 +271,7 @@ export function buildTelegramConfirmationText(input: {
   if (input.packageLabel) lines.push(`📦 ${input.packageLabel}`)
 
   lines.push(`စုစုပေါင်း: ${input.totalPrice.toLocaleString('en-US')} ks`)
-  if (input.showPaymentInfo) lines.push('───────────', ...PAYMENT_INFO_LINES)
+  if (input.showPaymentInfo) lines.push('Booking အတည်ပြုပြီးမှ ငွေပေးချေနည်း ရွေးနိုင်ပါတယ်ရှင်။')
 
   return lines.join('\n')
 }

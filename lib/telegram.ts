@@ -49,6 +49,36 @@ async function telegramRequest<T>(method: string, body: Record<string, unknown>,
   return responseBody
 }
 
+/** Bound both the Telegram metadata and the actual bytes received. Never log the tokenized URL. */
+export async function downloadTelegramImage(fileId: string, limit: number): Promise<Buffer> {
+  const signal = AbortSignal.timeout(10000)
+  const file = await telegramRequest<{ ok: boolean; result?: { file_size?: number; file_path?: string } }>(
+    'getFile', { file_id: fileId }, signal,
+  )
+  const path = file.result?.file_path
+  if (!file.ok || !path || !/^[\w./-]+$/.test(path) || path.includes('..') || (file.result?.file_size ?? 0) > limit) {
+    throw new Error('Invalid Telegram file')
+  }
+  const response = await fetch(`https://api.telegram.org/file/bot${process.env.TELEGRAM_BOT_TOKEN}/${path}`, {
+    signal, cache: 'no-store', redirect: 'error',
+  })
+  if (!response.ok || !response.body) throw new Error('Telegram download failed')
+  const reader = response.body.getReader()
+  const chunks: Uint8Array[] = []
+  let size = 0
+  while (true) {
+    const { value, done } = await reader.read()
+    if (done) break
+    size += value.byteLength
+    if (size > limit) {
+      await reader.cancel()
+      throw new Error('Telegram file too large')
+    }
+    chunks.push(value)
+  }
+  return Buffer.concat(chunks)
+}
+
 export async function sendMessage(
   chatId: string,
   text: string,

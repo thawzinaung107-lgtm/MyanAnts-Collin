@@ -1,3 +1,4 @@
+import { choosePayment, paymentKeyboard, receiveSlip, type SlipMessage } from '@/lib/telegram-payment'
 import { timingSafeEqual } from 'node:crypto'
 import { extractBookingIntentFromHistory, chat, MESSENGER_SYSTEM_PROMPT, type BookingIntent, type ChatMessage } from '@/lib/claude'
 import { answerCallbackQuery, sendChatAction, sendMessage, type TelegramInlineKeyboardMarkup } from '@/lib/telegram'
@@ -69,7 +70,7 @@ const SHIFT_ACK_LABELS: Record<string, string> = {
 
 export interface TelegramUpdate {
   update_id?: number
-  message?: {
+  message?: SlipMessage & {
     message_id?: number
     chat?: { id?: number | string }
     text?: string
@@ -132,6 +133,8 @@ export interface TelegramWebhookDependencies {
   createBooking?: (customerId: string, draft: TelegramBookingDraft) => Promise<Booking>
   loadProfile?: typeof loadTelegramProfile
   saveProfile?: typeof saveTelegramProfile
+  choosePayment?: typeof choosePayment
+  receiveSlip?: typeof receiveSlip
   logError: (message: string, context: Record<string, unknown>) => Promise<void>
 }
 
@@ -622,6 +625,11 @@ async function handleTelegramCallback(
     return { text: 'ဒီ button ကို အသုံးပြုခွင့် မရှိပါရှင်' }
   }
 
+  if (callback.data?.startsWith('TG_PAY|') && deps.choosePayment) {
+    await answerCallback(deps, callback.id, 'စစ်ဆေးပေးနေပါတယ်ရှင်', { chat_id: chatId })
+    return deps.choosePayment(chatId, callback.data)
+  }
+
   const addressChoice = callback.data?.match(/^TG_ADDR\|(old|new)\|(.+)$/)
   if (addressChoice) {
     const fields = { ...serviceRequest.collected_fields_json }
@@ -721,14 +729,11 @@ async function handleTelegramCallback(
     await safeLogError(deps, 'Customer profile sync failed', { booking_id: booking?.id, stage: 'telegram_profile_save' })
   }
   const lines = [`Booking #${booking?.booking_number} မှတ်သားပြီးပါပြီရှင် ✅`]
-  if (needsTelegramPayment(draft.pendingPayload)) {
-    lines.push(
-      'ငွေလွှဲပြီးရင် ငွေလွှဲပြေစာ Screenshot ဒါမှမဟုတ် ငွေလွှဲနံပါတ် (Ref) ကို ဒီမှာ ပို့ပေးပါရှင်။',
-      'ငွေလက်ခံရရှိပါက ဝန်ဆောင်မှုအဖွဲ့ ဆက်သွယ်ပေးပါမယ်ရှင်။',
-    )
-  }
+  const needsPayment = needsTelegramPayment(draft.pendingPayload)
+  if (needsPayment) lines.push('ငွေပေးချေနည်း ရွေးပေးပါရှင်။')
   return {
     text: lines.join('\n'),
+    markup: needsPayment ? paymentKeyboard(booking.id) : undefined,
     relatedBookingId: booking.id,
     requestFinalized: true,
   }
@@ -839,8 +844,12 @@ export async function processTelegramUpdate(
       const inBookingFlow = isActiveBookingRequest(serviceRequest)
       const greeting = !isNonText && !textAction ? await prefillProfile(serviceRequest, chatId, deps) : ''
       if (isNonText) {
-        reply = NON_TEXT_REPLY
-        replyMarkup = serviceKeyboard()
+        const slip = message && (message.photo?.length || message.document)
+          ? await deps.receiveSlip?.(chatId, message)
+          : null
+        reply = slip?.text ?? NON_TEXT_REPLY
+        replyMarkup = slip ? slip.markup : serviceKeyboard()
+        relatedBookingId = slip?.relatedBookingId ?? null
       } else if (isTelegramStartCommand(messageText)) {
         if (greeting) await persistCollectedFields(serviceRequest, { ...serviceRequest.collected_fields_json }, null, deps, context)
         reply = telegramWelcomeMessage()
@@ -853,6 +862,7 @@ export async function processTelegramUpdate(
           message: { chat: { id: chatId } },
         }, chatId, serviceRequest, deps)
         reply = callbackResult.text
+        replyMarkup = callbackResult.markup
         relatedBookingId = callbackResult.relatedBookingId ?? null
       } else {
         const currentFields = { ...(serviceRequest.collected_fields_json ?? {}) }
@@ -1069,6 +1079,8 @@ export function createSupabaseDependencies(): TelegramWebhookDependencies {
     prepareBooking: prepareTelegramBooking,
     loadProfile: loadTelegramProfile,
     saveProfile: saveTelegramProfile,
+    choosePayment,
+    receiveSlip,
     async createBooking(customerId, draft) {
       return createTelegramBooking(customerId, draft.pendingPayload)
     },

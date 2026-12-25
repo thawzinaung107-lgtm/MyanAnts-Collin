@@ -461,7 +461,7 @@ test.describe('Telegram webhook synthetic contract', () => {
     expect(state.bookingId).toBe('booking-1')
   })
 
-  test('Telegram and Messenger cards show the same prepaid instructions once', () => {
+  test('Telegram defers details until selection; Messenger still shows the shared instructions once', () => {
     const details = {
       name: 'Synthetic Customer', date: '2027-01-15', teamSize: 1, township: 'Bahan',
       busStop: 'Test stop', address: 'Test address', servicePrice: 50000,
@@ -471,11 +471,11 @@ test.describe('Telegram webhook synthetic contract', () => {
       ...details, serviceName: 'Standard', totalPrice: 50000, shift: 'morning',
       showPaymentInfo: needsTelegramPayment({ packageId: 'none', addonsTotal: 0 }),
     })
-    for (const card of [telegram, messenger]) {
-      expect(card.split(PAYMENT_INFO_LINES.join('\n')).length).toBe(2)
-      for (const label of ['MMQR', 'KBZ Bank', 'CB Bank', 'AYA Bank', 'ကြိုတင်ငွေချေမှ']) {
-        expect(card.includes(label), label).toBe(true)
-      }
+    expect(telegram).not.toContain('MMQR')
+    expect(messenger.split(PAYMENT_INFO_LINES.join('\n')).length).toBe(2)
+    for (const label of ['MMQR', 'KBZ Bank', 'CB Bank', 'AYA Bank', 'ကြိုတင်ငွေချေမှ']) {
+      expect(messenger.includes(label), label).toBe(true)
+      expect(telegram.includes(label), label).toBe(false)
     }
     expect(needsTelegramPayment({ packageId: 'pkg', addonsTotal: 12000 })).toBe(true)
     const prepaid = buildTelegramConfirmationText({
@@ -495,8 +495,28 @@ test.describe('Telegram webhook synthetic contract', () => {
     expect(state.bookingId).toBe('booking-1')
     expect(state.conversationState).toBe('completed')
     expect(state.replies[0]).toContain('MA-20270115-001')
-    expect(state.replies[0]).toMatch(/screenshot.*ref/i)
+    expect(state.replyMarkups[0]?.inline_keyboard.flat().map(b => b.text)).toEqual(['MMQR', 'KBZ', 'CB', 'AYA', 'Cash'])
     expect(state.records[1]?.related_booking_id).toBe('booking-1')
+  })
+
+  test('payment buttons and media bypass AI, deduplicate and preserve the active request', async () => {
+    const state = makeState({ service_type: '8hr vip' })
+    const deps = makeDeps(state)
+    const handled: string[] = []
+    deps.choosePayment = async (_, data) => ({ text: data })
+    deps.receiveSlip = async (_, message) => {
+      handled.push(message.document?.file_id ?? message.photo![0].file_id)
+      return message.document ? null : { text: 'received', relatedBookingId: 'booking-1' }
+    }
+    await processTelegramUpdate(callbackUpdate(130, 'TG_PAY|CB|booking-1'), deps)
+    const photo = { update_id: 131, message: { chat: { id: 456789 }, photo: [{ file_id: 'a', width: 4, height: 4 }] } }
+    await processTelegramUpdate(photo, deps)
+    await processTelegramUpdate(photo, deps)
+    await processTelegramUpdate({ update_id: 132, message: { chat: { id: 456789 }, document: { file_id: 'b' } } }, deps)
+    expect(handled).toEqual(['a', 'b'])
+    expect(state.replies).toEqual(['TG_PAY|CB|booking-1', 'received', expect.stringContaining('(text)')])
+    expect(state.fields).toEqual({ service_type: '8hr vip' })
+    expect(state.extractCalls + state.aiReplyCalls).toBe(0)
   })
 
   test('duplicate confirm callback does not create another booking', async () => {
@@ -525,7 +545,7 @@ test.describe('Telegram webhook synthetic contract', () => {
     expect(state.bookingCreates).toBe(1)
     expect(state.bookingId).toBe('booking-1')
     expect(state.conversationState).toBe('completed')
-    expect(state.replies[0]).toMatch(/screenshot.*ref/i)
+    expect(state.replyMarkups[0]?.inline_keyboard.flat().map(b => b.text)).toEqual(['MMQR', 'KBZ', 'CB', 'AYA', 'Cash'])
   })
 
   test('incomplete fields do not create a booking', async () => {
