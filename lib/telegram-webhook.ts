@@ -21,6 +21,7 @@ import {
   keyboardForField,
   looksLikeBookingRequest,
   looksLikeQuestion,
+  matchTypedDate,
   parseFieldCallback,
   resolveDateToken,
   serviceKeyboard,
@@ -247,7 +248,11 @@ function mergeIntentFields(
 ): Record<string, unknown> {
   const fields: Record<string, unknown> = { ...existing }
   if (intent?.service_type) fields.service_type = intent.service_type
-  if (intent?.date) fields.date = intent.date
+  // An explicit date reply takes precedence over a missing or guessed AI date.
+  const expectingDate = getNextMissingTelegramBookingField(fields)?.key === 'date'
+  const typed = expectingDate && !looksLikeQuestion(messageText) ? matchTypedDate(messageText) : undefined
+  const date = typed === undefined ? intent?.date : typed
+  if (date) fields.date = date
   if (intent?.shift) fields.shift = intent.shift
   if (intent?.township) fields.township = intent.township
   if (intent?.bus_stop) fields.bus_stop = intent.bus_stop

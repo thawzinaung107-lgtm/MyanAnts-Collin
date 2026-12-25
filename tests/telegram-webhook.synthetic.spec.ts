@@ -1,4 +1,6 @@
 import { test, expect } from '@playwright/test'
+import { mock } from 'node:test'
+import { extractKeywordFields } from '@/lib/telegram-fallback'
 import { NextRequest } from 'next/server'
 import { POST } from '../app/api/telegram/webhook/route'
 import {
@@ -584,6 +586,77 @@ test.describe('Telegram webhook synthetic contract', () => {
     expect(state.bookingCreates).toBe(1)
     expect(state.replies.at(-1)).toContain('MA-')
     expect(state.typingCalls).toBeGreaterThan(0)
+  })
+
+  test('typed booking dates accept Myanmar digits, English months and day/month', () => {
+    for (const text of ['30 ရက်', '30 ရက်နေ့', '၃၀ ရက်', 'December 30', '30/12']) {
+      expect(extractKeywordFields(text, { today: '2026-12-26' }).date, text).toBe('2026-12-30')
+    }
+    expect(extractKeywordFields('28 ရက်', { today: '2026-02-28' }).date).toBe('2026-02-28')
+    expect(extractKeywordFields('၂၉ ရက်', { today: '2028-01-31' }).date).toBe('2028-02-29')
+    expect(extractKeywordFields('30 ရက် ရလား?', { today: '2026-12-26' }).date).toBeUndefined()
+  })
+
+  test('day/month stays separate from a township and does not replace a date during address collection', () => {
+    const today = '2026-12-26'
+    expect(extractKeywordFields('30/12၊ ဗဟန်း', { today, awaiting: 'date' })).toEqual({
+      date: '2026-12-30', township: 'ဗဟန်း',
+    })
+    expect(extractKeywordFields('အမှတ် 30/12 ဗိုလ်ချုပ်လမ်း', { today, awaiting: 'address' })).toEqual({
+      address: 'အမှတ် 30/12 ဗိုလ်ချုပ်လမ်း',
+    })
+  })
+
+  test('typed date with AI down confirms the full date and continues to shift and township', async () => {
+    mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-26T05:00:00Z') })
+    try {
+      const state = makeState({ service_type: '3hr standard', awaiting_field: 'ရက်' })
+      state.failIntentExtraction = true
+      const deps = makeDeps(state)
+      await processTelegramUpdate(
+        { update_id: 987720, message: { chat: { id: 456789 }, text: '30 ရက်နေ့လိုချင်တာ' } }, deps,
+      )
+      expect(state.fields.date).toBe('2026-12-30')
+      expect(state.replies[0]).toContain('ဟုတ်ကဲ့ရှင့်၊ 30 December 2026 (Wednesday) မှတ်ထားပေးပါမယ်ရှင်။')
+      expect(state.replyMarkups[0]?.inline_keyboard.flat().map(b => b.callback_data)).toContain('TG_FIELD|shift|noon')
+      await processTelegramUpdate(callbackUpdate(987721, 'TG_FIELD|shift|noon'), deps)
+      expect(state.fields).toMatchObject({ date: '2026-12-30', shift: 'noon', awaiting_field: 'မြို့နယ်' })
+    } finally {
+      mock.timers.reset()
+    }
+  })
+
+  test('day-only replies roll into January based on Yangon time even when AI misses the date', async () => {
+    mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-29T18:00:00Z') })
+    try {
+      const state = makeState({ service_type: '3hr standard', awaiting_field: 'ရက်' })
+      state.intent = { intent: 'booking' }
+      await processTelegramUpdate(
+        { update_id: 987722, message: { chat: { id: 456789 }, text: '5 ရက်' } }, makeDeps(state),
+      )
+      expect(state.fields).toMatchObject({ date: '2027-01-05', awaiting_field: 'အချိန်ဆိုင်း' })
+      expect(state.replies[0]).toContain('5 January 2027 (Tuesday)')
+      expect(extractKeywordFields('29 ရက်').date).toBe('2027-01-29')
+    } finally {
+      mock.timers.reset()
+    }
+  })
+
+  test('past, impossible and ambiguous dates keep the date question and buttons', async () => {
+    mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-26T05:00:00Z') })
+    try {
+      for (const text of ['25/12', 'December 25', '2026-12-25', '31/02', '0 ရက်', '32 ရက်', '29 ရက်၊ 30 ရက်']) {
+        const state = makeState({ service_type: '3hr standard', awaiting_field: 'ရက်' })
+        if (text === '31/02') state.intent = { intent: 'booking', date: '2027-03-03' }
+        await processTelegramUpdate({ update_id: 987723, message: { chat: { id: 456789 }, text } }, makeDeps(state))
+        expect(state.fields.date, text).toBeUndefined()
+        expect(state.fields.awaiting_field).toBe('ရက်')
+        expect(state.replies[0]).toContain('ဘယ်ရက် လိုချင်တာလဲရှင်?')
+        expect(state.replyMarkups[0]?.inline_keyboard.flat()).toHaveLength(3)
+      }
+    } finally {
+      mock.timers.reset()
+    }
   })
 
   test('field buttons capture service, date and shift with validation', async () => {

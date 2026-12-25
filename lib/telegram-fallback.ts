@@ -147,11 +147,49 @@ const WEEKDAYS: Array<{ pattern: RegExp; weekday: number }> = [
   { pattern: /စနေ|saturday/i, weekday: 6 },
 ]
 
-function matchDate(text: string, today: string): string | null {
-  const found: string[] = []
+const MONTHS = [
+  'january', 'february', 'march', 'april', 'may', 'june',
+  'july', 'august', 'september', 'october', 'november', 'december',
+]
+const NAMED_DATE = new RegExp('\\b(' + MONTHS.join('|') + ')\\s+(\\d{1,2})(?!\\d)(?:,?\\s+(\\d{4})\\b)?', 'gi')
+const SLASH_DATE = /(?<![\d/])(\d{1,2})\/(\d{1,2})(?:\/(\d{4}))?(?![\d/])/g
 
-  const iso = /(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)/.exec(text)
-  if (iso && isIsoDate(iso[0])) found.push(iso[0])
+/** Only a day without a month can roll forward. Keep the requested day for strict validation. */
+function calendarDate(today: string, day: number, month?: number, year?: number): string {
+  const [currentYear, currentMonth, currentDay] = today.split('-').map(Number)
+  const roll = month === undefined && day < currentDay
+  const targetMonth = month ?? (roll ? currentMonth % 12 + 1 : currentMonth)
+  const targetYear = year ?? (roll && currentMonth === 12 ? currentYear + 1 : currentYear)
+  return [targetYear, String(targetMonth).padStart(2, '0'), String(day).padStart(2, '0')].join('-')
+}
+
+/** Undefined means no date was typed. Null means the date needs clarification. */
+export function matchTypedDate(text: string, today: string = yangonToday(), allowSlash = true): string | null | undefined {
+  const found: string[] = []
+  const normalized = toAsciiDigits(text)
+  for (const [iso] of Array.from(normalized.matchAll(/(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)/g))) {
+    found.push(iso)
+  }
+  for (const [, day] of Array.from(normalized.matchAll(/(?<![\d/-])(\d{1,2})\s*ရက်/g))) {
+    found.push(calendarDate(today, Number(day)))
+  }
+  if (allowSlash) {
+    for (const [, day, month, year] of Array.from(normalized.matchAll(SLASH_DATE))) {
+      found.push(calendarDate(today, Number(day), Number(month), year ? Number(year) : undefined))
+    }
+  }
+  for (const [, name, day, year] of Array.from(normalized.matchAll(NAMED_DATE))) {
+    found.push(calendarDate(today, Number(day), MONTHS.indexOf(name.toLowerCase()) + 1, year ? Number(year) : undefined))
+  }
+  if (!found.length) return undefined
+  if (found.some(date => !isIsoDate(date) || date < today)) return null
+  return new Set(found).size === 1 ? found[0] : null
+}
+
+function matchDate(text: string, today: string, allowSlash = true): string | null {
+  const typed = matchTypedDate(text, today, allowSlash)
+  if (typed === null) return null
+  const found: string[] = typed ? [typed] : []
 
   for (const { pattern, offset } of RELATIVE_DATES) {
     if (pattern.test(text)) found.push(addDays(today, offset))
@@ -249,7 +287,7 @@ for (const name of Object.values(TOWNSHIPS).flat()) {
   if (burmese) TOWNSHIP_ALIASES.set(burmese, name)
 }
 
-const SEGMENT_SPLIT = /[၊,။\n|/]+/
+const SEGMENT_SPLIT = /[၊,။\n|]+|(?<!\d)\/|\/(?!\d)/
 const BUS_STOP_MARKERS = /မှတ်တိုင်|ဘူတာရုံ|ကားဂိတ်|စျေးတန်း/
 
 function segmentsOf(text: string): string[] {
@@ -311,13 +349,14 @@ function splitLocation(
   text: string,
   township: string,
   today: string,
+  allowSlash: boolean,
 ): { bus_stop?: string; address?: string } {
   const busStops: string[] = []
   const addresses: string[] = []
   for (const segment of segmentsOf(text)) {
     if (segment.includes(township) || stripTownshipAffix(segment) === township) continue
     // A segment that answers another field is not part of the location.
-    if (matchDate(segment, today) || matchShift(segment) || detectServiceHint(segment)) continue
+    if (matchDate(segment, today, allowSlash) || matchShift(segment) || detectServiceHint(segment)) continue
     if (BUS_STOP_MARKERS.test(segment)) busStops.push(segment)
     else addresses.push(segment)
   }
@@ -349,7 +388,9 @@ export function extractKeywordFields(
   const fields: KeywordFields = {}
   if (!text.trim() || looksLikeQuestion(messageText)) return fields
 
-  const date = matchDate(text, today)
+  // Once the booking has advanced, a number like 30/12 can be a house number.
+  const allowSlash = !options.awaiting || options.awaiting === 'date' || options.awaiting === 'service_type'
+  const date = matchDate(text, today, allowSlash)
   if (date) fields.date = date
 
   const shift = matchShift(text)
@@ -364,7 +405,7 @@ export function extractKeywordFields(
   })
   if (township) {
     fields.township = township
-    Object.assign(fields, splitLocation(text, township, today))
+    Object.assign(fields, splitLocation(text, township, today, allowSlash))
   } else if (
     (options.awaiting === 'address' || options.awaiting === 'bus_stop') &&
     Object.keys(fields).length === 0
