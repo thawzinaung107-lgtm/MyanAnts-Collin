@@ -50,15 +50,16 @@ function numberOrDefault(value: unknown, fallback: number): number {
 }
 
 export function getMissingTelegramBookingFields(fields: TelegramBookingFields): string[] {
+  // Ask order: service → date → shift → township → address/bus_stop → name → phone (last).
   const required: Array<[keyof TelegramBookingFields, string]> = [
     ['service_type', 'ဝန်ဆောင်မှု အမျိုးအစား'],
-    ['customer_name', 'အမည်'],
-    ['phone', 'ဖုန်းနံပါတ်'],
     ['date', 'ရက်'],
     ['shift', 'အချိန်ဆိုင်း'],
     ['township', 'မြို့နယ်'],
-    ['bus_stop', 'အနီးဆုံးကားမှတ်တိုင်'],
     ['address', 'လိပ်စာ'],
+    ['bus_stop', 'အနီးဆုံးကားမှတ်တိုင်'],
+    ['customer_name', 'အမည်'],
+    ['phone', 'ဖုန်းနံပါတ်'],
   ]
 
   return required

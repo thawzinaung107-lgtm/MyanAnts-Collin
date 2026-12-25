@@ -24,6 +24,7 @@ type State = {
   bookingCreates: number
   intent: BookingIntent | null
   failIntentExtraction: boolean
+  failAiReply: boolean
   extractCalls: number
   aiReplyCalls: number
 }
@@ -54,6 +55,7 @@ function makeState(fields: Record<string, unknown> = {}): State {
     bookingCreates: 0,
     intent: null,
     failIntentExtraction: false,
+    failAiReply: false,
     extractCalls: 0,
     aiReplyCalls: 0,
   }
@@ -136,6 +138,7 @@ function makeDeps(state: State): TelegramWebhookDependencies {
     },
     async generateReply() {
       state.aiReplyCalls += 1
+      if (state.failAiReply) throw new Error('synthetic reply failure')
       return 'synthetic reply'
     },
     async sendReply(_chatId, text, replyMarkup) {
@@ -199,9 +202,104 @@ test.describe('Telegram webhook synthetic contract', () => {
       deps,
     )
     expect(booking.body.status).toBe('ok')
-    expect(state.replies[2]).toContain('အမည်')
+    expect(state.replies[2]).toContain('ရက်')
+    expect(state.replies[2]).not.toContain('အမည်')
     expect(state.replies[2]).not.toBe('synthetic reply')
+    expect(state.fields.awaiting_field).toBe('ရက်')
+  })
+
+  test('missing fields are asked in order: date, shift, township, address, bus stop, name, phone', async () => {
+    const state = makeState()
+    const deps = makeDeps(state)
+    const steps: Array<{ intent: BookingIntent; text: string; next: string }> = [
+      { intent: { intent: 'booking', service_type: '3hr standard' }, text: '3hr standard ယူမယ်', next: 'ရက်' },
+      { intent: { intent: 'booking', date: '2027-01-15' }, text: 'မနက်ဖြန် လိုချင်တယ်', next: 'အချိန်ဆိုင်း' },
+      { intent: { intent: 'booking', shift: 'morning' }, text: 'မနက်ဆိုင်း', next: 'မြို့နယ်' },
+      { intent: { intent: 'booking', township: 'Bahan' }, text: 'ဗဟန်း', next: 'လိပ်စာ' },
+      { intent: { intent: 'booking', address: '12 Bo Gyoke Road' }, text: 'ဗိုလ်ချုပ်လမ်း', next: 'အနီးဆုံးကားမှတ်တိုင်' },
+      { intent: { intent: 'booking', bus_stop: 'Shwe Dagon Pagoda' }, text: 'ရွှေတိဂုံဘုရားမှတ်တိုင်', next: 'အမည်' },
+      { intent: { intent: 'booking', customer_name: 'Synthetic Customer' }, text: 'သော်ဇင်အောင်', next: 'ဖုန်းနံပါတ်' },
+      { intent: { intent: 'booking', phone: '09999999999' }, text: '09999999999', next: '' },
+    ]
+
+    let updateId = 987670
+    for (const step of steps) {
+      state.intent = step.intent
+      const result = await processTelegramUpdate(
+        { update_id: updateId++, message: { chat: { id: 456789 }, text: step.text } },
+        deps,
+      )
+
+      expect(result.body.status).toBe('ok')
+      if (step.next) {
+        expect(state.fields.awaiting_field).toBe(step.next)
+        expect(state.replies.at(-1)).toContain(step.next)
+      }
+    }
+
+    expect(state.replies.at(-1)).toBe('synthetic confirmation')
+    expect(state.fields.awaiting_field).toBeUndefined()
+    expect(state.aiReplyCalls).toBe(0)
+  })
+
+  for (const sideIntent of ['inquiry', 'other'] as const) {
+    test(`${sideIntent} during collection gets an AI answer and the flow continues`, async () => {
+      const state = makeState({ service_type: '3hr standard' })
+      state.intent = { intent: sideIntent }
+
+      const result = await processTelegramUpdate(
+        { update_id: 987680, message: { chat: { id: 456789 }, text: 'နောက်တစ်ပတ်ထဲ ဘယ်ရက် ရလဲ' } },
+        makeDeps(state),
+      )
+
+      expect(result.body.status).toBe('ok')
+      expect(state.aiReplyCalls).toBe(1)
+      expect(state.replies[0]).toContain('synthetic reply')
+      expect(state.replies[0]).toContain('ရက်')
+      expect(state.fields.service_type).toBe('3hr standard')
+      expect(state.fields.awaiting_field).toBe('ရက်')
+      expect(state.conversationState).toBe('collecting')
+    })
+  }
+
+  test('inquiry during collection still asks the next field when the AI answer fails', async () => {
+    const state = makeState({ service_type: '3hr standard' })
+    state.intent = { intent: 'inquiry' }
+    state.failAiReply = true
+
+    const result = await processTelegramUpdate(
+      { update_id: 987681, message: { chat: { id: 456789 }, text: 'နောက်တစ်ပတ်ထဲ ဘယ်ရက် ရလဲ' } },
+      makeDeps(state),
+    )
+
+    expect(result.body.status).toBe('ok')
+    expect(state.replies[0]).toContain('ရက်')
+    expect(state.replies[0]).not.toContain('synthetic reply')
+    expect(state.fields.awaiting_field).toBe('ရက်')
+    expect(state.conversationState).toBe('collecting')
+    expect(state.errors).toContain('synthetic reply failure')
+  })
+
+  test('a side question while the name is being asked is not stored as the name', async () => {
+    const fields = { ...completeFields }
+    delete fields.customer_name
+    delete fields.phone
+    fields.awaiting_field = 'အမည်'
+    const state = makeState(fields)
+    state.intent = { intent: 'inquiry' }
+
+    const result = await processTelegramUpdate(
+      { update_id: 987682, message: { chat: { id: 456789 }, text: 'နောက်တစ်ပတ်ထဲ ဘယ်ရက် ရလဲ? ပြန်ဆက်သွယ်ရင် 09123456789 ကို ခေါ်ပေးပါ' } },
+      makeDeps(state),
+    )
+
+    expect(result.body.status).toBe('ok')
+    expect(state.fields.customer_name).toBeUndefined()
+    expect(state.fields.phone).toBeUndefined()
     expect(state.fields.awaiting_field).toBe('အမည်')
+    expect(state.replies[0]).toContain('synthetic reply')
+    expect(state.replies[0]).toContain('အမည်')
+    expect(state.bookingCreates).toBe(0)
   })
 
   test('new text after completed conversation starts a fresh request', async () => {

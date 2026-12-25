@@ -102,6 +102,11 @@ function isBookingIntent(intent: BookingIntent | null): boolean {
   return intent?.intent === 'booking' || intent?.intent === 'rebook'
 }
 
+/** Side questions (inquiry / other) asked while a booking is still being collected. */
+function isSideQuestionIntent(intent: BookingIntent | null): boolean {
+  return intent?.intent === 'inquiry' || intent?.intent === 'other'
+}
+
 function isActiveBookingRequest(request: TelegramServiceRequest): boolean {
   return request.conversation_state === 'collecting' ||
     Object.keys(request.collected_fields_json ?? {}).some((key) => key !== 'awaiting_field')
@@ -136,6 +141,10 @@ function mergeIntentFields(
   if (intent?.team_size) fields.team_size = intent.team_size
   if (intent?.customer_name) fields.customer_name = intent.customer_name
   if (intent?.phone) fields.phone = intent.phone
+
+  // A side question is answered by the AI, never parsed as a name/phone answer —
+  // otherwise the question text itself would be stored as the customer's name.
+  if (isSideQuestionIntent(intent)) return fields
 
   const phoneMatch = messageText.match(/(?<!\d)09(?:[\s-]?\d){7,9}(?!\d)/)
   if (!fields.phone && phoneMatch?.[0]) {
@@ -472,7 +481,21 @@ export async function processTelegramUpdate(
           } else {
             const nextMissingField = missingFields[0]
             collectedFields = { ...collectedFields, awaiting_field: nextMissingField }
-            reply = questionForMissingField(nextMissingField)
+            const nextQuestion = questionForMissingField(nextMissingField)
+            // A side question mid-collection must not stall the booking: answer it, then keep asking.
+            reply = nextQuestion
+            if (isSideQuestionIntent(intent)) {
+              try {
+                reply = `${await deps.generateReply(history, messageText)}\n\n${nextQuestion}`
+              } catch (error) {
+                // AI unavailable — fall back to the next question so collection keeps moving.
+                await deps.logError(error instanceof Error ? error.message : String(error), {
+                  stage: 'telegram_side_question_reply',
+                  update_id: update.update_id,
+                  chat_id: chatId,
+                })
+              }
+            }
           }
 
           if (!replyMarkup) {
