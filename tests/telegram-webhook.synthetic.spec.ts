@@ -7,7 +7,8 @@ import {
   type TelegramWebhookDependencies,
 } from '../lib/telegram-webhook'
 import type { BookingIntent } from '../lib/claude'
-import type { InsertMessageLog } from '../types/database'
+import type { InsertMessageLog, Booking } from '../types/database'
+import type { TelegramBookingDraft, TelegramBookingFields } from '../lib/telegram-booking'
 
 type State = {
   externalIds: Set<string>
@@ -15,13 +16,63 @@ type State = {
   replies: string[]
   errors: string[]
   requests: number
+  fields: Record<string, unknown>
+  bookingId: string | null
+  conversationState: string
+  bookingCreates: number
 }
 
-function makeState(): State {
-  return { externalIds: new Set(), records: [], replies: [], errors: [], requests: 0 }
+const completeFields: Record<string, unknown> = {
+  service_type: '3hr standard',
+  date: '2027-01-15',
+  shift: 'morning',
+  township: 'Bahan',
+  bus_stop: 'Shwe Dagon Pagoda',
+  address: '12 Bo Gyoke Road',
+  customer_name: 'Synthetic Customer',
+  phone: '09999999999',
+  team_size: 1,
+}
+
+function makeState(fields: Record<string, unknown> = {}): State {
+  return {
+    externalIds: new Set(),
+    records: [],
+    replies: [],
+    errors: [],
+    requests: Object.keys(fields).length > 0 ? 1 : 0,
+    fields: { ...fields },
+    bookingId: null,
+    conversationState: 'collecting',
+    bookingCreates: 0,
+  }
 }
 
 function makeDeps(state: State): TelegramWebhookDependencies {
+  const draft: TelegramBookingDraft = {
+    customerId: 'customer-1',
+    pendingPayload: {
+      serviceId: 'service-1',
+      serviceName: '3hr Standard',
+      durationHours: 3,
+      tier: 'standard',
+      date: '2027-01-15',
+      shift: 'morning',
+      township: 'Bahan',
+      teamSize: 1,
+      basePrice: 50000,
+      urgentFee: 0,
+      holidayFee: 0,
+      addonsTotal: 0,
+      discount: 0,
+      totalPrice: 50000,
+      packageId: 'none',
+      sessionLabel: 'none',
+    },
+    confirmationText: 'synthetic confirmation',
+    persistedFields: { ...state.fields },
+  }
+
   return {
     async findExternalMessage(id) {
       return state.externalIds.has(id)
@@ -36,17 +87,36 @@ function makeDeps(state: State): TelegramWebhookDependencies {
       return {}
     },
     async findServiceRequest() {
-      return state.requests ? { id: 'request-1', ai_reply_count: 0, collected_fields_json: {} } : null
+      return state.requests
+        ? {
+            id: 'request-1',
+            ai_reply_count: 0,
+            conversation_state: state.bookingId ? 'completed' : state.conversationState,
+            status: state.bookingId ? 'completed' : 'new',
+            booking_id: state.bookingId,
+            collected_fields_json: state.fields,
+          }
+        : null
     },
     async createServiceRequest() {
       state.requests += 1
-      return { id: 'request-1', ai_reply_count: 0, collected_fields_json: {} }
+      return { id: 'request-1', ai_reply_count: 0, collected_fields_json: state.fields }
     },
     async loadConversationHistory() {
       return []
     },
-    async updateServiceRequest() {
+    async updateServiceRequest(_id, updates) {
+      if (typeof updates.collected_fields_json === 'object' && updates.collected_fields_json !== null) {
+        state.fields = updates.collected_fields_json as Record<string, unknown>
+      }
+      if (typeof updates.booking_id === 'string') state.bookingId = updates.booking_id
+      if (typeof updates.conversation_state === 'string') state.conversationState = updates.conversation_state
       return {}
+    },
+    async claimBookingConfirmation() {
+      if (state.conversationState !== 'collecting' || state.bookingId) return false
+      state.conversationState = 'confirming'
+      return true
     },
     async extractIntent(): Promise<BookingIntent | null> {
       return { intent: 'inquiry' }
@@ -57,8 +127,31 @@ function makeDeps(state: State): TelegramWebhookDependencies {
     async sendReply(_chatId, text) {
       state.replies.push(text)
     },
+    async answerCallbackQuery() {},
+    async prepareBooking(_chatId: string, fields: TelegramBookingFields) {
+      return { ...draft, persistedFields: { ...fields } }
+    },
+    async createBooking() {
+      state.bookingCreates += 1
+      return {
+        id: `booking-${state.bookingCreates}`,
+        booking_number: `MA-20270115-${String(state.bookingCreates).padStart(3, '0')}`,
+      } as Booking
+    },
     async logError(message) {
       state.errors.push(message)
+    },
+  }
+}
+
+function callbackUpdate(updateId: number, data = 'TG_BOOKING_CONFIRM') {
+  return {
+    update_id: updateId,
+    callback_query: {
+      id: `callback-${updateId}`,
+      data,
+      from: { id: 456789 },
+      message: { message_id: updateId, chat: { id: 456789 } },
     },
   }
 }
@@ -84,6 +177,62 @@ test.describe('Telegram webhook synthetic contract', () => {
     expect(state.replies).toHaveLength(1)
     expect(result.body.response_time_ms).toBeLessThan(2000)
     expect(performance.now() - started).toBeLessThan(2000)
+  })
+
+  test('valid complete booking fields show inline confirmation buttons', async () => {
+    const state = makeState(completeFields)
+    const result = await processTelegramUpdate(
+      { update_id: 987653, message: { chat: { id: 456789 }, text: 'အချက်အလက်အပြည့်ပါ' } },
+      makeDeps(state),
+    )
+
+    expect(result.body.status).toBe('ok')
+    expect(state.bookingCreates).toBe(0)
+    expect(state.replies[0]).toBe('synthetic confirmation')
+  })
+
+  test('confirm callback creates exactly one booking and sets completed state', async () => {
+    const state = makeState(completeFields)
+    const deps = makeDeps(state)
+    const result = await processTelegramUpdate(callbackUpdate(987650), deps)
+
+    expect(result.body.status).toBe('ok')
+    expect(state.bookingCreates).toBe(1)
+    expect(state.bookingId).toBe('booking-1')
+    expect(state.conversationState).toBe('completed')
+    expect(state.replies[0]).toContain('MA-20270115-001')
+    expect(state.records[1]?.related_booking_id).toBe('booking-1')
+  })
+
+  test('duplicate confirm callback does not create another booking', async () => {
+    const state = makeState(completeFields)
+    const deps = makeDeps(state)
+    await processTelegramUpdate(callbackUpdate(987651), deps)
+    const second = await processTelegramUpdate(callbackUpdate(987652), deps)
+
+    expect(second.body.status).toBe('ok')
+    expect(state.bookingCreates).toBe(1)
+    expect(state.bookingId).toBe('booking-1')
+    expect(state.replies[1]).toContain('Booking ရှိပြီးသား')
+  })
+
+  test('incomplete fields do not create a booking', async () => {
+    const state = makeState({ service_type: '3hr standard', date: '2027-01-15' })
+    const result = await processTelegramUpdate(callbackUpdate(987653), makeDeps(state))
+
+    expect(result.body.status).toBe('ok')
+    expect(state.bookingCreates).toBe(0)
+    expect(state.bookingId).toBeNull()
+    expect(state.replies[0]).toContain('အချိန်ဆိုင်း')
+  })
+
+  test('unknown callback data does not create a booking', async () => {
+    const state = makeState(completeFields)
+    const result = await processTelegramUpdate(callbackUpdate(987654, 'TG_BOOKING_CONFIRM|tampered'), makeDeps(state))
+
+    expect(result.body.status).toBe('ok')
+    expect(state.bookingCreates).toBe(0)
+    expect(state.replies[0]).toContain('မမှန်ကန်တော့ပါ')
   })
 
   test('invalid and missing secrets return 401 before database work', async () => {

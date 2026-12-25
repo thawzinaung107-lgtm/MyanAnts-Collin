@@ -2,6 +2,15 @@
 
 const TELEGRAM_API_URL = 'https://api.telegram.org/bot'
 
+export interface TelegramInlineKeyboardButton {
+  text: string
+  callback_data: string
+}
+
+export interface TelegramInlineKeyboardMarkup {
+  inline_keyboard: TelegramInlineKeyboardButton[][]
+}
+
 export interface TelegramSendMessageResponse {
   ok: boolean
   description?: string
@@ -20,20 +29,43 @@ function isDummyToken(token: string | undefined): boolean {
   )
 }
 
-export async function sendMessage(chatId: string, text: string): Promise<void> {
+async function telegramRequest<T>(method: string, body: Record<string, unknown>): Promise<T> {
   const token = process.env.TELEGRAM_BOT_TOKEN
   if (isDummyToken(token)) {
     throw new Error('TELEGRAM_BOT_TOKEN is missing or still contains a dummy value')
   }
 
-  const response = await fetch(`${TELEGRAM_API_URL}${token}/sendMessage`, {
+  const response = await fetch(`${TELEGRAM_API_URL}${token}/${method}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ chat_id: chatId, text }),
+    body: JSON.stringify(body),
   })
 
-  const responseBody = (await response.json().catch(() => null)) as TelegramSendMessageResponse | null
-  if (!response.ok || responseBody?.ok !== true) {
+  const responseBody = (await response.json().catch(() => null)) as T | null
+  if (!response.ok || !responseBody) {
+    throw new Error(`Telegram ${method} failed: ${JSON.stringify(responseBody)}`)
+  }
+  return responseBody
+}
+
+export async function sendMessage(
+  chatId: string,
+  text: string,
+  replyMarkup?: TelegramInlineKeyboardMarkup,
+): Promise<void> {
+  const body: Record<string, unknown> = { chat_id: chatId, text }
+  if (replyMarkup) body.reply_markup = replyMarkup
+  const responseBody = await telegramRequest<TelegramSendMessageResponse>('sendMessage', body)
+  if (responseBody.ok !== true) {
     throw new Error(`Telegram sendMessage failed: ${JSON.stringify(responseBody)}`)
+  }
+}
+
+export async function answerCallbackQuery(callbackQueryId: string, text?: string): Promise<void> {
+  const body: Record<string, unknown> = { callback_query_id: callbackQueryId }
+  if (text) body.text = text
+  const responseBody = await telegramRequest<TelegramSendMessageResponse>('answerCallbackQuery', body)
+  if (responseBody.ok !== true) {
+    throw new Error(`Telegram answerCallbackQuery failed: ${JSON.stringify(responseBody)}`)
   }
 }
