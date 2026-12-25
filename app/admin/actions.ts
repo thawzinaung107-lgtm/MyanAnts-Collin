@@ -6,6 +6,7 @@ import { createServerClient } from '@/lib/supabase-auth'
 import { generateFeedbackToken } from '@/lib/feedback-token'
 import { logRequestEvent } from '@/lib/logRequestEvent'
 import { sendCustomerMessage } from '@/lib/send-customer-message'
+import { sendMessage as sendTelegramMessage } from '@/lib/telegram'
 import { withRetry } from '@/lib/supabase-retry'
 import {
   calcCancellationFee,
@@ -696,13 +697,31 @@ export async function markCustomerSmsSentAction(
 
 // ── Payment Confirmation ──────────────────────────────────────────────────────
 
+async function notifyTelegramPayment(bookingId: string, bookingNumber: string): Promise<void> {
+  // Use the originating request, since the same customer may book through other channels.
+  const signal = AbortSignal.timeout(3000)
+  const { data, error } = await supabaseAdmin
+    .from('service_requests')
+    .select('reply_channel_user_id')
+    .eq('booking_id', bookingId)
+    .eq('source_channel', 'telegram')
+    .eq('reply_channel', 'telegram')
+    .abortSignal(signal)
+    .maybeSingle()
+  if (error) throw new Error('Telegram payment recipient lookup failed')
+  if (!data) return
+  const chatId = data?.reply_channel_user_id?.trim()
+  if (!chatId) throw new Error('Missing Telegram payment recipient')
+  await sendTelegramMessage(chatId, `Booking #${bookingNumber}\nငွေလက်ခံရရှိပါပြီရှင်။ ကျေးဇူးတင်ပါတယ်ရှင်။`, undefined, signal)
+}
+
 export async function confirmPaymentAction(
   bookingId: string,
   payload: { payment_channel: string; payment_ref?: string }
 ): Promise<void> {
   if (!payload.payment_channel) throw new Error('ငွေပေးချေနည်း ရွေးပါ')
   const now = new Date().toISOString()
-  const { error } = await supabaseAdmin
+  const { data: confirmed, error } = await supabaseAdmin
     .from('bookings')
     .update({
       payment_channel: payload.payment_channel,
@@ -712,7 +731,12 @@ export async function confirmPaymentAction(
       updated_at: now,
     })
     .eq('id', bookingId)
+    .is('payment_confirmed_at', null)
+    .select('booking_number')
+    .maybeSingle()
   if (error) throw new Error(`ငွေလက်ခံမှတ်တမ်း မသိမ်းနိုင်ပါ: ${error.message}`)
+  // A concurrent confirmation already claimed this payment.
+  if (!confirmed) return
   await logRequestEvent(supabaseAdmin, {
     request_id: bookingId,
     event_type: 'status_change',
@@ -726,6 +750,11 @@ export async function confirmPaymentAction(
       confirmed_at: now,
     },
   }).catch(err => console.error('[logRequestEvent] payment confirm failed:', err))
+  try {
+    await notifyTelegramPayment(bookingId, confirmed?.booking_number)
+  } catch {
+    console.error('[Telegram] Payment notification failed', { bookingId })
+  }
   revalidatePath(`/admin/bookings/${bookingId}`)
   revalidatePath('/admin')
 }

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import type { MessengerWebhookBody, MessengerEvent, QuickReply } from '@/lib/messenger'
+import { PAYMENT_INFO_LINES } from '@/lib/payment-info'
 import { verifyMessengerSignature } from '@/lib/messenger-signature'
 import {
   sendText,
@@ -257,15 +258,7 @@ function buildConfirmCardText(input: {
   if (input.packageLabel) lines.push(`📦 ${input.packageLabel}`)
   lines.push(`စုစုပေါင်း: ${input.total.toLocaleString('en-US')} ks`, '───────────')
   if (input.showPaymentInfo) {
-    lines.push(
-      'ငွေချေရန်:',
-      '📱 MMQR: MyanAnts Ygn (အသုံးအများဆုံး - Pay အားလုံးရ)',
-      '🏦 KBZ Bank: 23151123900067901',
-      '🏦 CB Bank: 0050600900026328',
-      '🏦 AYA Bank: 40037925406',
-      '',
-      'ကြိုတင်ငွေချေမှ ဝန်ဆောင်မှု ရရှိမှာ ဖြစ်ပါတယ်'
-    )
+    lines.push(...PAYMENT_INFO_LINES)
   }
   return lines.join('\n')
 }

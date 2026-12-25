@@ -3,6 +3,7 @@
  * Docs: https://developers.facebook.com/docs/messenger-platform/send-messages
  */
 
+import { PAYMENT_INFO_LINES } from '@/lib/payment-info'
 import { supabaseAdmin } from './supabase'
 
 const PAGE_ACCESS_TOKEN = process.env.MESSENGER_PAGE_ACCESS_TOKEN!
@@ -204,15 +205,7 @@ export const TEMPLATES = {
     if (params.packageLabel) lines.push(`📦 ${params.packageLabel}`)
     lines.push(`စုစုပေါင်း: ${MMK(params.total)}`, `───────────`)
     if (params.showPaymentInfo !== false) {
-      lines.push(
-        `ငွေချေရန်:`,
-        `📱 MMQR: MyanAnts Ygn (အသုံးအများဆုံး - Pay အားလုံးရ)`,
-        `🏦 KBZ Bank: 23151123900067901`,
-        `🏦 CB Bank: 0050600900026328`,
-        `🏦 AYA Bank: 40037925406`,
-        ``,
-        `ကြိုတင်ငွေချေမှ ဝန်ဆောင်မှု ရရှိမှာ ဖြစ်ပါတယ်`
-      )
+      lines.push(...PAYMENT_INFO_LINES)
     }
     return lines.join('\n')
   },

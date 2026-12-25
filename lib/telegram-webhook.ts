@@ -6,6 +6,7 @@ import {
   formatDateLabel,
   getMissingTelegramBookingFields,
   getNextMissingTelegramBookingField,
+  needsTelegramPayment,
   prepareTelegramBooking,
   TELEGRAM_BOOKING_FIELD_KEYS,
   telegramBookingFieldKeyForLabel,
@@ -658,8 +659,15 @@ async function handleTelegramCallback(
   }
 
   await answerCallback(deps, callback.id, 'Booking အတည်ပြုပြီးပါပြီ', { chat_id: chatId, booking_id: booking.id })
+  const lines = [`Booking #${booking?.booking_number} မှတ်သားပြီးပါပြီရှင် ✅`]
+  if (needsTelegramPayment(draft.pendingPayload)) {
+    lines.push(
+      'ငွေလွှဲပြီးရင် ငွေလွှဲပြေစာ Screenshot ဒါမှမဟုတ် ငွေလွှဲနံပါတ် (Ref) ကို ဒီမှာ ပို့ပေးပါရှင်။',
+      'ငွေလက်ခံရရှိပါက ဝန်ဆောင်မှုအဖွဲ့ ဆက်သွယ်ပေးပါမယ်ရှင်။',
+    )
+  }
   return {
-    text: `Booking #${booking.booking_number} မှတ်သားပြီးပါပြီရှင် ✅\nငွေလက်ခံရရှိပါက ဝန်ဆောင်မှုအဖွဲ့ ဆက်သွယ်ပေးပါမယ်`,
+    text: lines.join('\n'),
     relatedBookingId: booking.id,
     requestFinalized: true,
   }

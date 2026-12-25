@@ -29,7 +29,7 @@ function isDummyToken(token: string | undefined): boolean {
   )
 }
 
-async function telegramRequest<T>(method: string, body: Record<string, unknown>): Promise<T> {
+async function telegramRequest<T>(method: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
   const token = process.env.TELEGRAM_BOT_TOKEN
   if (isDummyToken(token)) {
     throw new Error('TELEGRAM_BOT_TOKEN is missing or still contains a dummy value')
@@ -39,6 +39,7 @@ async function telegramRequest<T>(method: string, body: Record<string, unknown>)
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
+    signal,
   })
 
   const responseBody = (await response.json().catch(() => null)) as T | null
@@ -52,10 +53,11 @@ export async function sendMessage(
   chatId: string,
   text: string,
   replyMarkup?: TelegramInlineKeyboardMarkup,
+  signal?: AbortSignal,
 ): Promise<void> {
   const body: Record<string, unknown> = { chat_id: chatId, text }
   if (replyMarkup) body.reply_markup = replyMarkup
-  const responseBody = await telegramRequest<TelegramSendMessageResponse>('sendMessage', body)
+  const responseBody = await telegramRequest<TelegramSendMessageResponse>('sendMessage', body, signal)
   if (responseBody.ok !== true) {
     throw new Error(`Telegram sendMessage failed: ${JSON.stringify(responseBody)}`)
   }

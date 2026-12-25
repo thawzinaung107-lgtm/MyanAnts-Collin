@@ -1,5 +1,8 @@
 import { test, expect } from '@playwright/test'
 import { mock } from 'node:test'
+import { TEMPLATES } from '@/lib/messenger'
+import { PAYMENT_INFO_LINES } from '@/lib/payment-info'
+import { buildTelegramConfirmationText, needsTelegramPayment } from '@/lib/telegram-booking'
 import { extractKeywordFields } from '@/lib/telegram-fallback'
 import { NextRequest } from 'next/server'
 import { POST } from '../app/api/telegram/webhook/route'
@@ -409,6 +412,30 @@ test.describe('Telegram webhook synthetic contract', () => {
     expect(state.bookingId).toBe('booking-1')
   })
 
+  test('Telegram and Messenger cards show the same prepaid instructions once', () => {
+    const details = {
+      name: 'Synthetic Customer', date: '2027-01-15', teamSize: 1, township: 'Bahan',
+      busStop: 'Test stop', address: 'Test address', servicePrice: 50000,
+    }
+    const messenger = TEMPLATES.confirmCard({ ...details, service: 'Standard', total: 50000, shift: 'morning' })
+    const telegram = buildTelegramConfirmationText({
+      ...details, serviceName: 'Standard', totalPrice: 50000, shift: 'morning',
+      showPaymentInfo: needsTelegramPayment({ packageId: 'none', addonsTotal: 0 }),
+    })
+    for (const card of [telegram, messenger]) {
+      expect(card.split(PAYMENT_INFO_LINES.join('\n')).length).toBe(2)
+      for (const label of ['MMQR', 'KBZ Bank', 'CB Bank', 'AYA Bank', 'ကြိုတင်ငွေချေမှ']) {
+        expect(card.includes(label), label).toBe(true)
+      }
+    }
+    expect(needsTelegramPayment({ packageId: 'pkg', addonsTotal: 12000 })).toBe(true)
+    const prepaid = buildTelegramConfirmationText({
+      ...details, serviceName: 'Standard', totalPrice: 50000, shift: 'morning',
+      packageLabel: 'Package 1/10', showPaymentInfo: needsTelegramPayment({ packageId: 'pkg', addonsTotal: 0 }),
+    })
+    expect(prepaid.includes('MMQR')).toBe(false)
+  })
+
   test('confirm callback creates exactly one booking and sets completed state', async () => {
     const state = makeState(completeFields)
     const deps = makeDeps(state)
@@ -419,6 +446,7 @@ test.describe('Telegram webhook synthetic contract', () => {
     expect(state.bookingId).toBe('booking-1')
     expect(state.conversationState).toBe('completed')
     expect(state.replies[0]).toContain('MA-20270115-001')
+    expect(state.replies[0]).toMatch(/screenshot.*ref/i)
     expect(state.records[1]?.related_booking_id).toBe('booking-1')
   })
 
@@ -448,6 +476,7 @@ test.describe('Telegram webhook synthetic contract', () => {
     expect(state.bookingCreates).toBe(1)
     expect(state.bookingId).toBe('booking-1')
     expect(state.conversationState).toBe('completed')
+    expect(state.replies[0]).toMatch(/screenshot.*ref/i)
   })
 
   test('incomplete fields do not create a booking', async () => {

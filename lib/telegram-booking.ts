@@ -1,4 +1,5 @@
 import { supabaseAdmin } from '@/lib/supabase'
+import { PAYMENT_INFO_LINES } from '@/lib/payment-info'
 import {
   calculatePrice,
   countAvailableWorkers,
@@ -180,7 +181,12 @@ export function formatDateLabel(isoDate: string): string {
   return `${datePart} (${weekday})`
 }
 
-function buildConfirmationText(input: {
+/** Match Messenger: a prepaid package without add-ons needs no new payment. */
+export function needsTelegramPayment(payload: Pick<PendingPayload, 'packageId' | 'addonsTotal'>): boolean {
+  return payload.packageId === 'none' || payload.addonsTotal > 0
+}
+
+export function buildTelegramConfirmationText(input: {
   name: string
   serviceName: string
   teamSize: number
@@ -192,6 +198,7 @@ function buildConfirmationText(input: {
   servicePrice: number
   totalPrice: number
   packageLabel?: string
+  showPaymentInfo: boolean
 }): string {
   const lines = [
     'Booking အတည်ပြုရန်',
@@ -206,11 +213,8 @@ function buildConfirmationText(input: {
 
   if (input.packageLabel) lines.push(`📦 ${input.packageLabel}`)
 
-  lines.push(
-    `စုစုပေါင်း: ${input.totalPrice.toLocaleString('en-US')} ks`,
-    '',
-    'အတည်ပြုပြီးပါက ငွေလက်ခံမှုကို စစ်ဆေးပေးပါမယ်ရှင်',
-  )
+  lines.push(`စုစုပေါင်း: ${input.totalPrice.toLocaleString('en-US')} ks`)
+  if (input.showPaymentInfo) lines.push('───────────', ...PAYMENT_INFO_LINES)
 
   return lines.join('\n')
 }
@@ -292,7 +296,8 @@ export async function prepareTelegramBooking(
     customerId: customer.id,
     pendingPayload,
     persistedFields,
-    confirmationText: buildConfirmationText({
+    confirmationText: buildTelegramConfirmationText({
+      showPaymentInfo: needsTelegramPayment(pendingPayload),
       name: customerName,
       serviceName: service.name,
       teamSize,
