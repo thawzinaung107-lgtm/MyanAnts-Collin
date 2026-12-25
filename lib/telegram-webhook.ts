@@ -34,7 +34,7 @@ import {
   SERVICE_PRICE_LINES,
   type TelegramFieldCallback,
 } from '@/lib/telegram-fallback'
-import { toAsciiDigits } from '@/lib/phone-utils'
+import { sanitizePhone, toAsciiDigits } from '@/lib/phone-utils'
 import { supabaseAdmin } from '@/lib/supabase'
 import type { Booking } from '@/types/database'
 import type { InsertMessageLog } from '@/types/database'
@@ -121,7 +121,7 @@ export interface TelegramWebhookDependencies {
   findServiceRequest: (chatId: string, includeClosed?: boolean) => Promise<TelegramServiceRequest | null>
   createServiceRequest: (chatId: string) => Promise<TelegramServiceRequest | null>
   loadConversationHistory: (chatId: string, since?: string) => Promise<ChatMessage[]>
-  updateServiceRequest: (id: string, updates: Record<string, unknown>) => Promise<{ error?: string }>
+  updateServiceRequest: (id: string, updates: Record<string, unknown>, expectedReplyCount?: number) => Promise<{ error?: string; stale?: boolean }>
   claimBookingConfirmation: (id: string) => Promise<boolean>
   extractIntent: (history: ChatMessage[], text: string) => Promise<BookingIntent | null>
   generateReply: (history: ChatMessage[], text: string) => Promise<string>
@@ -288,6 +288,10 @@ function questionForMissingField(field: string): string {
 
 // ── Natural-language replies ──────────────────────────────────────────────────
 
+function maskedPhone(phone: string): string {
+  return `09•••${sanitizePhone(phone).slice(-3)}`
+}
+
 function describeCapturedField(key: TelegramBookingFieldKey, value: string): string {
   const trimmed = value.trim()
   switch (key) {
@@ -306,7 +310,7 @@ function describeCapturedField(key: TelegramBookingFieldKey, value: string): str
     case 'customer_name':
       return trimmed.length <= 40 ? trimmed : 'အမည်'
     case 'phone':
-      return `ဖုန်း ${trimmed}`
+      return `ဖုန်း ${maskedPhone(trimmed)}`
   }
 }
 
@@ -373,6 +377,38 @@ function parseTextAction(text: string): 'confirm' | 'edit' | null {
 
 // ── Collection ────────────────────────────────────────────────────────────────
 
+// Two updates may read the same prompt before either has finished. Only the
+// first write for that turn should send the next question.
+class SupersededProfileTurn extends Error {}
+
+function profileTurn(request: TelegramServiceRequest) {
+  const fields = request.collected_fields_json
+  return fields?.saved_location || fields?.saved_phone ? request.ai_reply_count ?? undefined : undefined
+}
+
+function profileChoice(requestId: string, fields: Record<string, unknown>) {
+  const saved = (fields as TelegramProfile).saved_location
+  if (fields.awaiting_field === 'address_choice' && saved) {
+    return {
+      text: `📍 ${saved.address}၊ ${saved.township}၊ ${saved.bus_stop}\nအရင်လိပ်စာပဲလား၊ လိပ်စာအသစ်လားရှင်?`,
+      markup: { inline_keyboard: [[
+        { text: 'အရင်လိပ်စာ', callback_data: `TG_ADDR|old|${requestId}` },
+        { text: 'လိပ်စာအသစ်', callback_data: `TG_ADDR|new|${requestId}` },
+      ]] },
+    }
+  }
+  if (fields.awaiting_field === 'phone_choice' && typeof fields.saved_phone === 'string') {
+    return {
+      text: `ဆက်သွယ်ရမယ့် ဖုန်းနံပါတ်က အရင်နံပါတ် ${maskedPhone(fields.saved_phone)} ပဲလားရှင်၊ အသစ်လားရှင်?`,
+      markup: { inline_keyboard: [[
+        { text: 'အရင်နံပါတ်', callback_data: `TG_PHONE|old|${requestId}` },
+        { text: 'နံပါတ်အသစ်', callback_data: `TG_PHONE|new|${requestId}` },
+      ]] },
+    }
+  }
+  return null
+}
+
 /**
  * Continue the booking from the fields collected so far: show the confirmation
  * card when everything is there, otherwise ask the next missing field (with
@@ -397,7 +433,6 @@ async function advanceCollection(
 ): Promise<CollectionResult> {
   const { serviceRequest, chatId, intent, prefix, acknowledgement } = input
   const collectedFields = input.fields
-  if (collectedFields.township) delete collectedFields.saved_location
   const missingFields = getMissingTelegramBookingFields(collectedFields)
 
   if (missingFields.length === 0 && deps.prepareBooking) {
@@ -413,10 +448,12 @@ async function advanceCollection(
         ai_reply_count: (serviceRequest.ai_reply_count ?? 0) + 1,
         last_ai_reply_at: new Date().toISOString(),
         updated_at: new Date().toISOString(),
-      })
+      }, profileTurn(serviceRequest))
+      if (draftUpdate.stale) throw new SupersededProfileTurn()
       if (draftUpdate.error) throw new Error(`Telegram draft update failed: ${draftUpdate.error}`)
       return { text: withPrefix(prefix, draft.confirmationText), markup: callbackKeyboard(), fields, persisted: true }
     } catch (error) {
+      if (error instanceof SupersededProfileTurn) throw error
       await safeLogError(deps, errorMessage(error), { ...context, stage: 'telegram_prepare_booking' })
       const message = errorMessage(error)
       const text = message.includes('No workers available')
@@ -436,16 +473,13 @@ async function advanceCollection(
   }
 
   collectedFields.awaiting_field = next.label
-  const saved = (collectedFields as TelegramProfile).saved_location
-  if (next.key === 'township' && saved && !collectedFields.address && !collectedFields.bus_stop) {
-    collectedFields.awaiting_field = 'address_choice'
-    const question = `📍 ${saved.address}၊ ${saved.township}၊ ${saved.bus_stop}\nအရင်လိပ်စာပဲလား၊ လိပ်စာအသစ်လားရှင်?`
+  if (next.key === 'township' && collectedFields.saved_location) collectedFields.awaiting_field = 'address_choice'
+  if (next.key === 'phone' && collectedFields.saved_phone) collectedFields.awaiting_field = 'phone_choice'
+  const choice = profileChoice(serviceRequest.id, collectedFields)
+  if (choice) {
     return {
-      text: withPrefix(prefix, [acknowledgement, question].filter(Boolean).join('\n')),
-      markup: { inline_keyboard: [[
-        { text: 'အရင်လိပ်စာ', callback_data: `TG_ADDR|old|${serviceRequest.id}` },
-        { text: 'လိပ်စာအသစ်', callback_data: `TG_ADDR|new|${serviceRequest.id}` },
-      ]] },
+      text: [acknowledgement, choice.text].filter(Boolean).join('\n'),
+      markup: choice.markup,
       fields: collectedFields, persisted: false,
     }
   }
@@ -468,8 +502,10 @@ async function persistCollectedFields(
     ai_reply_count: (serviceRequest.ai_reply_count ?? 0) + 1,
     last_ai_reply_at: new Date().toISOString(),
     updated_at: new Date().toISOString(),
-  })
+  }, profileTurn(serviceRequest))
+  if (requestUpdate.stale) throw new SupersededProfileTurn()
   if (requestUpdate.error) {
+    if (profileTurn(serviceRequest) !== undefined) throw new Error(requestUpdate.error)
     await safeLogError(deps, requestUpdate.error, { ...context, stage: 'update_service_request' })
   }
 }
@@ -618,6 +654,7 @@ async function handleTelegramCallback(
   chatId: string,
   serviceRequest: TelegramServiceRequest,
   deps: TelegramWebhookDependencies,
+  selected?: 'old' | 'new',
 ): Promise<CallbackResult> {
   const callbackUserId = callback.from?.id
   if (callbackUserId !== undefined && String(callbackUserId) !== chatId) {
@@ -630,18 +667,25 @@ async function handleTelegramCallback(
     return deps.choosePayment(chatId, callback.data)
   }
 
-  const addressChoice = callback.data?.match(/^TG_ADDR\|(old|new)\|(.+)$/)
-  if (addressChoice) {
+  if (selected) {
     const fields = { ...serviceRequest.collected_fields_json }
-    const saved = (fields as TelegramProfile).saved_location
-    if (!saved || addressChoice[2] !== serviceRequest.id || fields.awaiting_field !== 'address_choice' ||
-        serviceRequest.conversation_state !== 'collecting' || isFinalizedRequest(serviceRequest)) {
-      await answerCallback(deps, callback.id, 'မမှန်ကန်တော့ပါ', { chat_id: chatId })
-      return { text: 'ဒီလိပ်စာရွေးချယ်မှု သက်တမ်းကုန်သွားပါပြီရှင်။' }
-    }
     await answerCallback(deps, callback.id, 'မှတ်ထားပေးပါပြီရှင်', { chat_id: chatId })
-    delete fields.saved_location
-    if (addressChoice[1] === 'old') Object.assign(fields, saved)
+    if (fields.awaiting_field === 'address_choice') {
+      if (selected === 'old') {
+        Object.assign(fields, fields.saved_location)
+      } else {
+        delete fields.township
+        delete fields.address
+        delete fields.bus_stop
+        if (fields.phone) fields.saved_phone = fields.phone
+        delete fields.phone
+      }
+      delete fields.saved_location
+    } else {
+      if (selected === 'old') fields.phone = fields.saved_phone
+      else delete fields.phone
+      delete fields.saved_phone
+    }
     const context = { chat_id: chatId }
     const result = await advanceCollection({
       serviceRequest, chatId, fields, intent: null, prefix: '', acknowledgement: '',
@@ -823,6 +867,21 @@ export async function processTelegramUpdate(
     return { status: 500, body: { status: 'error' } }
   }
 
+  // Only the buttons on the current prompt can advance a saved-profile choice.
+  // /start can recover the keyboard if delivery failed or the message was deleted.
+  const pendingChoice = serviceRequest.conversation_state === 'collecting' && !isFinalizedRequest(serviceRequest)
+    ? profileChoice(serviceRequest.id, serviceRequest.collected_fields_json ?? {})
+    : null
+  const choice = callback?.data?.match(/^TG_(ADDR|PHONE)\|(old|new)\|(.+)$/)
+  const selected = choice && pendingChoice?.markup.inline_keyboard[0].some(b => b.callback_data === callback?.data)
+    ? choice[2] as 'old' | 'new' : undefined
+  const waiting = pendingChoice && !selected && !isNonText && !callback?.data?.startsWith('TG_PAY|') &&
+    !isTelegramStartCommand(message?.text ?? '')
+  if ((choice && !selected) || waiting) {
+    if (callback) await answerCallback(deps, callback.id, 'လက်ရှိမေးခွန်းကို ရွေးပေးပါရှင်', context)
+    return { status: 200, body: { status: 'ok' } }
+  }
+
   await showTyping(deps, chatId, context)
 
   let reply = FALLBACK_REPLY
@@ -834,7 +893,7 @@ export async function processTelegramUpdate(
       const fieldCallback = parseFieldCallback(callback.data)
       const callbackResult = fieldCallback
         ? await handleFieldCallback(callback, chatId, serviceRequest, deps, fieldCallback, context)
-        : await handleTelegramCallback(callback, chatId, serviceRequest, deps)
+        : await handleTelegramCallback(callback, chatId, serviceRequest, deps, selected)
       reply = callbackResult.text
       replyMarkup = callbackResult.markup
       relatedBookingId = callbackResult.relatedBookingId ?? null
@@ -852,8 +911,8 @@ export async function processTelegramUpdate(
         relatedBookingId = slip?.relatedBookingId ?? null
       } else if (isTelegramStartCommand(messageText)) {
         if (greeting) await persistCollectedFields(serviceRequest, { ...serviceRequest.collected_fields_json }, null, deps, context)
-        reply = telegramWelcomeMessage()
-        replyMarkup = serviceKeyboard()
+        reply = pendingChoice?.text ?? telegramWelcomeMessage()
+        replyMarkup = pendingChoice?.markup ?? serviceKeyboard()
       } else if (textAction) {
         const callbackResult = await handleTelegramCallback({
           id: undefined,
@@ -866,14 +925,19 @@ export async function processTelegramUpdate(
         relatedBookingId = callbackResult.relatedBookingId ?? null
       } else {
         const currentFields = { ...(serviceRequest.collected_fields_json ?? {}) }
-        const history = await loadHistory(deps, chatId, context, serviceRequest.created_at)
+        const awaitingKey = telegramBookingFieldKeyForLabel(currentFields.awaiting_field)
+        // A saved address in the previous prompt must not fill the new address.
+        const typedPhone = awaitingKey === 'phone' && !looksLikeQuestion(messageText)
+        const messages = typedPhone ? [] : await loadHistory(deps, chatId, context, serviceRequest.created_at)
+        const newAddress = messages.findIndex(m => m.role === 'user' && m.content === `TG_ADDR|new|${serviceRequest.id}`)
+        const history = messages.slice(newAddress + 1)
         const currentMissingFields = getMissingTelegramBookingFields(currentFields)
         const needsIntent = !(inBookingFlow && currentMissingFields.length === 0) ||
           /^(?:အမည်|နာမည်|ဖုန်း|name|phone|09|၀၉)/i.test(messageText.trim())
 
         let intent: BookingIntent | null = null
         let aiDown = false
-        if (needsIntent) {
+        if (needsIntent && !typedPhone) {
           try {
             intent = await deps.extractIntent(history, messageText)
           } catch (error) {
@@ -894,7 +958,6 @@ export async function processTelegramUpdate(
 
         if (chatReplied && greeting) await persistCollectedFields(serviceRequest, currentFields, null, deps, context)
         if (!chatReplied) {
-          const awaitingKey = telegramBookingFieldKeyForLabel(currentFields.awaiting_field)
           const isQuestion = looksLikeQuestion(messageText)
           const awaitingDate = (awaitingKey ?? getNextMissingTelegramBookingField(currentFields)?.key) === 'date'
           const questionDate = isQuestion && awaitingDate ? matchTypedDate(messageText) : undefined
@@ -902,7 +965,10 @@ export async function processTelegramUpdate(
           let collectedFields: Record<string, unknown>
           let answerPrefix = ''
 
-          if (questionDate !== undefined) {
+          if (typedPhone) {
+            collectedFields = { ...currentFields }
+            applyContactHeuristics(collectedFields, messageText, awaitingKey)
+          } else if (questionDate !== undefined) {
             // Only the explicit date answers the prompt. Ignore AI guesses, including on invalid dates.
             collectedFields = { ...currentFields }
             if (questionDate) collectedFields.date = questionDate
@@ -919,6 +985,14 @@ export async function processTelegramUpdate(
               answerPrefix = await answerSideQuestion(deps, history, messageText, context)
             }
           }
+
+          // History may include the previous address and phone. Neither is a selection.
+          if (currentFields.saved_location) {
+            delete collectedFields.township
+            delete collectedFields.address
+            delete collectedFields.bus_stop
+          }
+          if (currentFields.saved_phone) delete collectedFields.phone
 
           let acknowledgement = acknowledgeCapturedFields(currentFields, collectedFields)
           if (questionDate) acknowledgement += ' ' + AVAILABILITY_LINE
@@ -944,6 +1018,7 @@ export async function processTelegramUpdate(
       if (greeting) reply = withPrefix(greeting, reply.replace(/^မင်္ဂလာပါရှင်!?\s*/, ''))
     }
   } catch (error) {
+    if (error instanceof SupersededProfileTurn) return { status: 200, body: { status: 'ok' } }
     // Anything unexpected: log it and still answer the customer.
     await safeLogError(deps, errorMessage(error), { stage: 'process_update', update_id: update.update_id, chat_id: chatId })
     reply = FALLBACK_REPLY
@@ -1055,8 +1130,15 @@ export function createSupabaseDependencies(): TelegramWebhookDependencies {
           content: row.message_text as string,
         }))
     },
-    async updateServiceRequest(id, updates) {
-      const { error } = await supabaseAdmin.from('service_requests').update(updates).eq('id', id)
+    async updateServiceRequest(id, updates, expectedReplyCount) {
+      const query = supabaseAdmin.from('service_requests').update(updates).eq('id', id)
+      if (expectedReplyCount !== undefined) {
+        const { data, error } = await query.eq('ai_reply_count', expectedReplyCount).is('booking_id', null)
+          .select('id').maybeSingle()
+        if (error) return { error: error.message }
+        return { stale: !data?.id }
+      }
+      const { error } = await query
       return error ? { error: error.message } : {}
     },
     async claimBookingConfirmation(id) {

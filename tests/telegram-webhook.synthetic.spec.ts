@@ -2,7 +2,7 @@ import { test, expect } from '@playwright/test'
 import { mock } from 'node:test'
 import { TEMPLATES } from '@/lib/messenger'
 import { PAYMENT_INFO_LINES } from '@/lib/payment-info'
-import { buildTelegramConfirmationText, needsTelegramPayment } from '@/lib/telegram-booking'
+import { buildTelegramConfirmationText, needsTelegramPayment, saveTelegramProfile } from '@/lib/telegram-booking'
 import { extractKeywordFields } from '@/lib/telegram-fallback'
 import { NextRequest } from 'next/server'
 import { POST } from '../app/api/telegram/webhook/route'
@@ -71,6 +71,7 @@ function makeState(fields: Record<string, unknown> = {}): State {
 }
 
 function makeDeps(state: State): TelegramWebhookDependencies {
+  let replyCount = 0
   const draft: TelegramBookingDraft = {
     customerId: 'customer-1',
     pendingPayload: {
@@ -112,7 +113,7 @@ function makeDeps(state: State): TelegramWebhookDependencies {
       return state.requests
         ? {
             id: 'request-1',
-            ai_reply_count: 0,
+            ai_reply_count: replyCount,
             conversation_state: state.bookingId ? 'completed' : state.conversationState,
             status: state.bookingId ? 'completed' : 'new',
             booking_id: state.bookingId,
@@ -127,7 +128,9 @@ function makeDeps(state: State): TelegramWebhookDependencies {
     async loadConversationHistory() {
       return []
     },
-    async updateServiceRequest(_id, updates) {
+    async updateServiceRequest(_id, updates, expectedReplyCount) {
+      if (expectedReplyCount !== undefined && replyCount !== expectedReplyCount) return { stale: true }
+      if (typeof updates.ai_reply_count === 'number') replyCount = updates.ai_reply_count
       if (typeof updates.collected_fields_json === 'object' && updates.collected_fields_json !== null) {
         state.fields = updates.collected_fields_json as Record<string, unknown>
       }
@@ -189,14 +192,27 @@ function callbackUpdate(updateId: number, data = 'TG_BOOKING_CONFIRM') {
 }
 
 test.describe('Telegram webhook synthetic contract', () => {
-  for (const choice of ['old', 'new']) {
-    test(`returning chat: greet once, choose ${choice} address and skip known contacts`, async () => {
+  test('overlapping shift taps show one address prompt and no township follow-up', async () => {
+    const state = makeState({
+      service_type: '3hr standard', date: '2027-01-15', awaiting_field: 'အချိန်ဆိုင်း',
+      saved_location: { township: 'Bahan', address: 'Old street', bus_stop: 'Old stop' },
+    })
+    const deps = makeDeps(state)
+    await Promise.all([98, 99].map(id => processTelegramUpdate(callbackUpdate(id, 'TG_FIELD|shift|noon'), deps)))
+    expect(state.replies).toHaveLength(1)
+    expect(state.replies[0]).toContain('Old street')
+    expect(state.replies[0]).not.toContain('ဘယ်မြို့နယ်')
+    expect(state.fields.awaiting_field).toBe('address_choice')
+    expect(state.errors).toEqual([])
+  })
+
+  for (const [choice, phone] of [['old', 'skip'], ['new', 'old'], ['new', 'new']]) {
+    test(`returning chat: wait for one address choice, ${choice} address, ${phone} phone`, async () => {
       const state = makeState()
       const deps = makeDeps(state)
       const location = { township: 'Bahan', address: 'Old street', bus_stop: 'Old stop' }
-      deps.loadProfile = async () => ({ customer_name: 'ကိုထူးဝေကျော်', phone: '09111111111', saved_location: location })
-      const saved: TelegramBookingFields[] = []
-      deps.saveProfile = async (_, __, fields) => { saved.push(fields) }
+      deps.loadProfile = async () => ({ customer_name: 'ကိုထူးဝေကျော်', phone: '09111111456', saved_location: location })
+      deps.saveProfile = saveTelegramProfile
       let id = 100
       const send = (text: string) => processTelegramUpdate({ update_id: id++, message: { chat: { id: 456789 }, text } }, deps)
       const tap = (data: string) => processTelegramUpdate(callbackUpdate(id++, data), deps)
@@ -205,22 +221,68 @@ test.describe('Telegram webhook synthetic contract', () => {
       for (const data of ['service|3hr standard', 'date|tomorrow', 'shift|noon']) await tap('TG_FIELD|' + data)
       expect(state.replies.filter(r => r.includes('ပြန်တွေ့ရတာ'))).toHaveLength(1)
       expect(state.replies.at(-1)).toContain('Old street')
-      expect(state.replyMarkups.at(-1)?.inline_keyboard.flat()).toHaveLength(2)
+      expect(state.replies.at(-1)).not.toContain('ဘယ်မြို့နယ်')
+      expect(state.replyMarkups.at(-1)?.inline_keyboard.flat().map(b => b.text)).toEqual(['အရင်လိပ်စာ', 'လိပ်စာအသစ်'])
+      await send('ဟုတ်ကဲ့')
+      await send('ဗဟန်း')
+      await tap('TG_FIELD|shift|noon')
       await tap('TG_ADDR|old|other-request')
-      expect(state.fields.address).toBeUndefined()
+      expect(state.replies).toHaveLength(4)
+      expect(state.extractCalls).toBe(0)
+      expect(state.fields.awaiting_field).toBe('address_choice')
+      expect(state.fields.township).toBeUndefined()
       await tap(`TG_ADDR|${choice}|request-1`)
       if (choice === 'new') {
         expect(state.fields.awaiting_field).toBe('မြို့နယ်')
-        state.failIntentExtraction = true
+        expect(state.replies.at(-1)).toContain('ဘယ်မြို့နယ်')
         await send('လှိုင်')
         await send('New street')
+        state.intent = { intent: 'booking', bus_stop: 'New stop', phone: '09999999999' }
         await send('New stop')
+        expect(state.fields.awaiting_field).toBe('phone_choice')
+        expect(state.fields.phone).toBeUndefined()
+        expect(state.replies.at(-1)).toContain('အရင်နံပါတ် 09•••456 ပဲလားရှင်၊ အသစ်လားရှင်')
+        const buttons = state.replyMarkups.at(-1)?.inline_keyboard.flat()
+        expect(buttons?.map(b => b.text)).toEqual(['အရင်နံပါတ်', 'နံပါတ်အသစ်'])
+        expect(JSON.stringify(buttons)).not.toContain('09111111456')
+        await tap('TG_PHONE|old|other-request')
+        await tap('TG_ADDR|old|request-1')
+        await tap('TG_BOOKING_CONFIRM')
+        expect(state.replies).toHaveLength(8)
+        expect(state.bookingCreates).toBe(0)
+        await tap(buttons![phone === 'old' ? 0 : 1].callback_data)
+        if (phone === 'new') {
+          expect(state.replies.at(-1)).toContain('ဖုန်းနံပါတ်')
+          await send('123')
+          expect(state.fields.awaiting_field).toBe('ဖုန်းနံပါတ်')
+          await send('၀၉-၂၂၂၂၂၂၂၂၂')
+        }
+      } else {
+        expect(state.replies).toHaveLength(5)
       }
       expect(state.replies.at(-1)).toContain('synthetic confirmation')
-      expect(saved).toHaveLength(0)
-      await tap('TG_BOOKING_CONFIRM')
-      expect(saved[0]).toMatchObject({
-        customer_name: 'ကိုထူးဝေကျော်', phone: '09111111111',
+      expect(state.replies.join(' ')).not.toMatch(/09111111456|09999999999|09222222222/)
+      expect(state.fields.saved_phone).toBeUndefined()
+      const updates: unknown[] = []
+      mock.method(globalThis, 'fetch', async (input: Request | string | URL, init?: RequestInit) => {
+        const url = new URL(input instanceof Request ? input.url : String(input))
+        if (url.pathname.endsWith('/customers') && init?.method === 'PATCH') {
+          updates.push({ ...JSON.parse(String(init.body)), ...Object.fromEntries(url.searchParams) })
+          return Response.json({ id: 'customer-1' })
+        }
+        if (!url.pathname.endsWith('/customer_addresses')) throw new Error('Unexpected request')
+        return Response.json(init?.method === 'GET' ? [] : { id: 'address-1' })
+      })
+      try {
+        await tap('TG_BOOKING_CONFIRM')
+      } finally {
+        mock.restoreAll()
+      }
+      expect(state.errors).toEqual([])
+      expect(updates).toHaveLength(1)
+      expect(updates[0]).toMatchObject({
+        id: 'eq.customer-1', telegram_chat_id: 'eq.456789',
+        name: 'ကိုထူးဝေကျော်', phone: phone === 'new' ? '09222222222' : '09111111456',
         ...(choice === 'new' ? { address: 'New street', bus_stop: 'New stop' } : location),
       })
     })
