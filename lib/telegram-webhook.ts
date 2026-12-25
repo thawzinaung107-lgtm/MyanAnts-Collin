@@ -15,6 +15,7 @@ import {
 } from '@/lib/telegram-booking'
 import {
   AI_UNAVAILABLE_LINE,
+  AVAILABILITY_LINE,
   describeService,
   deterministicAnswerFor,
   extractKeywordFields,
@@ -811,14 +812,20 @@ export async function processTelegramUpdate(
 
         if (!chatReplied) {
           const awaitingKey = telegramBookingFieldKeyForLabel(currentFields.awaiting_field)
-          // The AI is down, or extraction returned nothing usable — keywords only.
+          const isQuestion = looksLikeQuestion(messageText)
+          const awaitingDate = (awaitingKey ?? getNextMissingTelegramBookingField(currentFields)?.key) === 'date'
+          const questionDate = isQuestion && awaitingDate ? matchTypedDate(messageText) : undefined
           const useKeywords = needsIntent && (aiDown || intent === null)
           let collectedFields: Record<string, unknown>
           let answerPrefix = ''
 
-          if (useKeywords) {
+          if (questionDate !== undefined) {
+            // Only the explicit date answers the prompt. Ignore AI guesses, including on invalid dates.
+            collectedFields = { ...currentFields }
+            if (questionDate) collectedFields.date = questionDate
+          } else if (useKeywords) {
             collectedFields = { ...currentFields, ...extractKeywordFields(messageText, { awaiting: awaitingKey }) }
-            if (looksLikeQuestion(messageText)) {
+            if (isQuestion) {
               answerPrefix = deterministicAnswerFor(messageText)
             } else {
               applyContactHeuristics(collectedFields, messageText, awaitingKey)
@@ -830,7 +837,9 @@ export async function processTelegramUpdate(
             }
           }
 
-          const acknowledgement = acknowledgeCapturedFields(currentFields, collectedFields)
+          let acknowledgement = acknowledgeCapturedFields(currentFields, collectedFields)
+          if (questionDate) acknowledgement += ' ' + AVAILABILITY_LINE
+
           if (useKeywords && !answerPrefix && !inBookingFlow && !acknowledgement && !looksLikeBookingRequest(messageText)) {
             // AI down, new conversation, nothing that looks like a booking: say so
             // plainly, then offer the service buttons instead of only asking a question.

@@ -386,7 +386,12 @@ export function extractKeywordFields(
   const today = options.today ?? yangonToday()
   const text = toAsciiDigits(messageText)
   const fields: KeywordFields = {}
-  if (!text.trim() || looksLikeQuestion(messageText)) return fields
+  if (!text.trim()) return fields
+  if (looksLikeQuestion(messageText)) {
+    // "31 ရက်နေ့ ရလား" answers the date prompt, but no other fields.
+    const date = options.awaiting === 'date' ? matchTypedDate(text, today) : undefined
+    return date ? { date } : {}
+  }
 
   // Once the booking has advanced, a number like 30/12 can be a house number.
   const allowSlash = !options.awaiting || options.awaiting === 'date' || options.awaiting === 'service_type'
@@ -425,7 +430,7 @@ const QUESTION_TAIL = /(?:လား|လဲ|ရှင်းပြပေး|ပြ
 const QUESTION_WORD =
   /ဘယ်|ဘာ|မေးချင်|သိချင်|ရှင်းပြ|ပြောပြပေး|ကူညီ|\b(?:how much|what|when|which|where|why|can i|do you|is there|are there)\b/i
 
-/** True when the message reads like a question — never store it as a field value. */
+/** A question must not be stored verbatim as a field value. */
 export function looksLikeQuestion(messageText: string): boolean {
   const text = toAsciiDigits(messageText).trim()
   return QUESTION_MARK.test(text) || QUESTION_TAIL.test(text) || QUESTION_WORD.test(text)

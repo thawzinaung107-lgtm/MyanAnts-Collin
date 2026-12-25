@@ -597,6 +597,53 @@ test.describe('Telegram webhook synthetic contract', () => {
     expect(extractKeywordFields('30 ရက် ရလား?', { today: '2026-12-26' }).date).toBeUndefined()
   })
 
+  for (const mode of ['inquiry', 'booking', 'AI down'] as const) {
+    test(`typed date question advances to shift with availability notice (${mode})`, async () => {
+      mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-26T05:00:00Z') })
+      try {
+        const state = makeState({ service_type: '3hr standard', awaiting_field: 'ရက်' })
+        if (mode === 'AI down') state.failIntentExtraction = true
+        else if (mode === 'booking') state.intent = { intent: mode, date: '2026-12-30', shift: 'noon' }
+        else state.intent = { intent: mode }
+        await processTelegramUpdate(
+          { update_id: 987724, message: { chat: { id: 456789 }, text: '31 ရက်နေ့ ရလား' } }, makeDeps(state),
+        )
+        expect(state.fields).toMatchObject({ date: '2026-12-31', awaiting_field: 'အချိန်ဆိုင်း' })
+        expect(state.replies).toEqual([
+          'ဟုတ်ကဲ့ရှင့်၊ 31 December 2026 (Thursday) မှတ်ထားပေးပါမယ်ရှင်။ ' +
+          'ဝန်ထမ်း ရှိ/မရှိကို အတည်ပြုချိန်မှာ ကျွန်မ စစ်ပေးပါမယ်ရှင်။ ဘယ်အချိန်ဆိုင်း လိုချင်တာလဲရှင်?',
+        ])
+        expect(state.replyMarkups[0]?.inline_keyboard.flat().map(b => b.callback_data)).toEqual([
+          'TG_FIELD|shift|morning', 'TG_FIELD|shift|noon',
+        ])
+        expect(state.aiReplyCalls).toBe(0)
+        expect(state.bookingCreates).toBe(0)
+      } finally {
+        mock.timers.reset()
+      }
+    })
+  }
+
+  test('date questions capture only a valid typed date and only while awaiting it', () => {
+    const options = { today: '2026-12-26', awaiting: 'date' }
+    expect(extractKeywordFields('၃၁ ရက်နေ့ မနက်ဆိုင်း ရလား?', options)).toEqual({ date: '2026-12-31' })
+    expect(extractKeywordFields('31/02 ရလား', options)).toEqual({})
+    expect(extractKeywordFields('ဘယ်ရက် ရလဲ', options)).toEqual({})
+    expect(extractKeywordFields('31 ရက်နေ့ ရလား', { ...options, awaiting: 'shift' })).toEqual({})
+  })
+
+  test('a price inquiry without a date still gets a fallback answer and the date prompt', async () => {
+    const state = makeState({ service_type: '3hr standard', awaiting_field: 'ရက်' })
+    state.failIntentExtraction = true
+    await processTelegramUpdate(
+      { update_id: 987725, message: { chat: { id: 456789 }, text: 'စျေးဘယ်လောက်လဲ' } }, makeDeps(state),
+    )
+    expect(state.replies[0]).toContain('50,000')
+    expect(state.replies[0]).toContain('ဘယ်ရက် လိုချင်တာလဲရှင်?')
+    expect(state.fields.date).toBeUndefined()
+    expect(state.fields.awaiting_field).toBe('ရက်')
+  })
+
   test('day/month stays separate from a township and does not replace a date during address collection', () => {
     const today = '2026-12-26'
     expect(extractKeywordFields('30/12၊ ဗဟန်း', { today, awaiting: 'date' })).toEqual({
