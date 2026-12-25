@@ -42,6 +42,7 @@ import { formatDateLong, formatMMK, shiftToLabel, tierLabel } from '@/lib/admin-
 import { renderWorkerSMS, renderCustomerSMS, renderSurveySMS } from '@/lib/sms-templates'
 import { OPS_PHONES } from '@/lib/ops-config'
 import StatusBadge from '@/app/admin/components/StatusBadge'
+import PaymentSlip from '@/app/admin/components/PaymentSlip'
 import PaymentConfirmCard from '@/app/admin/components/PaymentConfirmCard'
 import CompleteRatingModal from '@/app/admin/components/CompleteRatingModal'
 import { useToast } from '@/app/admin/components/ToastProvider'
@@ -334,7 +335,8 @@ export default function BookingDetailPage() {
   const { status } = booking
   const isFinal = status === 'completed' || status === 'cancelled'
   const canCancel = !isFinal
-  const paymentBlocked = !booking.payment_confirmed_at
+  const cashOnArrival = booking?.telegram_payment_method === 'Cash'
+  const paymentBlocked = !booking.payment_confirmed_at && !cashOnArrival
   const smsComplete = !!booking?.worker_sms_sent && !!booking?.customer_sms_sent
   const canComplete = booking?.status !== 'completed' && booking?.status !== 'cancelled' && smsComplete
   const addonSummary = bookingAddons.map((a) => ({ addon_name: a.addon_name, quantity: a.quantity }))
@@ -541,7 +543,13 @@ export default function BookingDetailPage() {
             </div>
           </div>
 
+          <section className="space-y-3 rounded-xl border border-zinc-200 bg-white p-5">
+            <h2 className="text-xs font-semibold text-zinc-500">ငွေပေးချေနည်း / ပြေစာ</h2>
+            <PaymentSlip method={booking?.telegram_payment_method ?? booking?.payment_channel}
+              slipUrl={booking?.slipUrl} slipUnavailable={booking?.slipUnavailable} />
+          </section>
           <PaymentConfirmCard
+            selectedMethod={booking?.telegram_payment_method}
             bookingId={booking.id}
             totalPrice={booking.total_price}
             paymentConfirmedAt={booking.payment_confirmed_at ?? null}
@@ -689,7 +697,7 @@ export default function BookingDetailPage() {
             </h2>
 
             {/* PENDING → Assign Worker */}
-            {status === 'pending' && (
+            {(status === 'pending' || (cashOnArrival && status === 'pending_assignment' && !activeAssignment)) && (
               <div className="space-y-2">
                 <button
                   onClick={() => !paymentBlocked && setShowWorkerPicker(!showWorkerPicker)}

@@ -5,6 +5,7 @@ import { useRouter } from 'next/navigation'
 import { useEffect, useState } from 'react'
 import { ArrowUp, ArrowUpRight, CheckCircle2, ChevronDown, RefreshCw } from 'lucide-react'
 import { formatDate, formatMMK, shiftToSlot } from '@/lib/admin-formatters'
+import PaymentSlip from '@/app/admin/components/PaymentSlip'
 import PaymentConfirmCard from '@/app/admin/components/PaymentConfirmCard'
 import { useToast } from '@/app/admin/components/ToastProvider'
 import type { QueueBooking } from './queue'
@@ -117,7 +118,11 @@ export default function PaymentQueue({ rows, totalAmount, initialTime }: {
                           </>
                         ) : '—'}
                       </div>
-                      <p className="font-semibold tabular-nums xl:text-right">{formatMMK(row?.total_price)}</p>
+                      <div className="flex flex-col gap-2 xl:items-end">
+                        <p className="font-semibold tabular-nums">{formatMMK(row?.total_price)}</p>
+                        <PaymentSlip method={row?.telegram_payment_method ?? row?.payment_channel}
+                          slipUrl={row?.slipUrl} slipUnavailable={row?.slipUnavailable} />
+                      </div>
                       <button aria-expanded={isOpen} onClick={() => setExpanded(isOpen ? null : row?.id)}
                         className="w-28 flex justify-center items-center gap-1 rounded-lg bg-[#29b672] hover:bg-[#24a062] text-white py-2 text-sm font-medium">
                         {isOpen ? 'ပိတ်ရန်' : 'အတည်ပြုရန်'}
@@ -127,6 +132,8 @@ export default function PaymentQueue({ rows, totalAmount, initialTime }: {
                     {isOpen && (
                       <div className="max-w-md ml-auto px-5 pb-4">
                         <PaymentConfirmCard
+                          key={row?.telegram_payment_method}
+                          selectedMethod={row?.telegram_payment_method}
                           bookingId={row?.id}
                           totalPrice={row?.total_price}
                           paymentConfirmedAt={null}

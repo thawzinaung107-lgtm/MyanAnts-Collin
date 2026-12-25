@@ -4,6 +4,41 @@ import { getPaymentQueue } from '@/app/admin/payment-queue/queue'
 
 test.afterEach(() => mock.restoreAll())
 
+test('queue signs only matching booking images and distinguishes missing, inaccessible and Cash rows', async () => {
+  const path = 'b1/00000000-0000-0000-0000-000000000001.jpg'
+  const requests: unknown[] = []
+  mock.method(globalThis, 'fetch', async (input: Request | URL | string, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : String(input))
+    if (url.pathname.endsWith('/bookings')) return Response.json([
+      { id: 'b1', telegram_payment_method: 'KBZ', payment_slip_path: path },
+      { id: 'b2', telegram_payment_method: 'CB', payment_slip_path: path },
+      { id: 'b3', telegram_payment_method: 'Cash', payment_slip_path: null },
+    ])
+    if (!url.pathname.endsWith('/object/sign/payment-slips')) throw new Error('Unexpected endpoint')
+    requests.push(JSON.parse(String(init?.body)))
+    return Response.json([{ path, signedURL: '/object/sign/payment-slips/preview.jpg', error: null }])
+  })
+  const { rows } = await getPaymentQueue()
+  expect(requests).toEqual([{ paths: [path], expiresIn: 600 }])
+  expect(rows[0]).toMatchObject({ telegram_payment_method: 'KBZ', slipUrl: expect.stringContaining('preview.jpg') })
+  expect(rows[0]).not.toHaveProperty('payment_slip_path')
+  expect(rows[1]).toMatchObject({ slipUnavailable: true, slipUrl: null })
+  expect(rows[2]).toMatchObject({ telegram_payment_method: 'Cash', slipUnavailable: false, slipUrl: null })
+})
+
+test('pending bookings are still visible before the draft migration is applied', async () => {
+  mock.method(globalThis, 'fetch', async (input: Request | URL | string) => {
+    const url = new URL(input instanceof Request ? input.url : String(input))
+    if (url.searchParams.get('select')?.includes('payment_slip_path')) {
+      return Response.json({ code: '42703', message: 'payment_slip_path does not exist' }, { status: 400 })
+    }
+    return Response.json([{ id: 'previous', total_price: 50000 }])
+  })
+  const { rows, totalAmount } = await getPaymentQueue()
+  expect(rows[0].id).toBe('previous')
+  expect(totalAmount).toBe(50000)
+})
+
 test('queue reads pending payments oldest first and totals all response pages', async () => {
   const rows = [
     { id: 'older', total_price: 75000, requests: [{ source_channel: 'telegram' }] },

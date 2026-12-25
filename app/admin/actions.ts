@@ -1,5 +1,6 @@
 'use server'
 
+import { withSlipPreviews, type SlipPreview } from '@/lib/payment-slips'
 import { revalidatePath } from 'next/cache'
 import { supabaseAdmin, supabaseRead } from '@/lib/supabase'
 import { createServerClient } from '@/lib/supabase-auth'
@@ -514,7 +515,8 @@ export async function resolveComplaintAction(payload: {
 
 // ── Booking Detail Types ──────────────────────────────────────────────────────
 
-export type BookingDetailRow = {
+export type BookingDetailRow = SlipPreview & {
+  telegram_payment_method?: string | null
   id: string
   booking_number: string
   customer_id: string
@@ -612,7 +614,7 @@ export async function getBookingByIdAction(id: string): Promise<BookingDetailRow
       console.error('[getBookingByIdAction]', error.message)
       throw new Error(`getBookingByIdAction read failed: ${error.message}`)
     }
-    const booking = data as BookingDetailRow
+    const [booking] = await withSlipPreviews([data as BookingDetailRow & { payment_slip_path?: string | null }])
     // Show the location booked then, even if the customer has since moved.
     const snapshot = data?.requests?.find((r: { address?: string }) => r?.address)
     if (snapshot && booking?.customer) {

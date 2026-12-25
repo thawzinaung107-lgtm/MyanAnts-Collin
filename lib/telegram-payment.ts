@@ -3,8 +3,8 @@ import sharp from 'sharp'
 import { supabaseAdmin } from '@/lib/supabase'
 import { downloadTelegramImage, type TelegramInlineKeyboardMarkup } from '@/lib/telegram'
 import { PAYMENT_CHOICES, PAYMENT_DETAILS, type PaymentChoice } from '@/lib/payment-info'
+import { SLIP_BUCKET } from '@/lib/payment-slips'
 
-export const SLIP_BUCKET = 'payment-slips'
 const LIMIT = 5 * 1024 * 1024
 const IMAGE_PROMPT = 'ငွေလွှဲပြီးရင် ငွေလွှဲပြေစာ Screenshot ကို ဓာတ်ပုံ သို့မဟုတ် JPG/PNG/WebP ဖိုင် (5 MB အထိ) အဖြစ် ပို့ပေးပါရှင်။'
 const RECEIVED = 'လက်ခံရရှိပါပြီ၊ စစ်ဆေးပြီး အတည်ပြုပေးပါမယ်ရှင်။'

@@ -5,13 +5,14 @@ import { CheckCircle, Loader2 } from 'lucide-react'
 import { confirmPaymentAction } from '../actions'
 import { formatMMK } from '@/lib/admin-formatters'
 
-const PAYMENT_CHANNELS = ['KBZPay', 'WavePay', 'CB Pay', 'Cash', 'Bank Transfer']
+const PAYMENT_CHANNELS = ['KBZPay', 'WavePay', 'CB Pay', 'MMQR', 'KBZ', 'CB', 'AYA', 'Cash', 'Bank Transfer']
 
 interface Props {
   bookingId: string
   totalPrice: number
   paymentConfirmedAt: string | null
   paymentChannel: string | null
+  selectedMethod?: string | null
   paymentRef: string | null
   onConfirmed: () => void
 }
@@ -21,10 +22,11 @@ export default function PaymentConfirmCard({
   totalPrice,
   paymentConfirmedAt,
   paymentChannel,
+  selectedMethod,
   paymentRef,
   onConfirmed,
 }: Props) {
-  const [channel, setChannel] = useState('')
+  const [channel, setChannel] = useState(selectedMethod ?? '')
   const [ref, setRef] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
