@@ -1,13 +1,33 @@
 import { timingSafeEqual } from 'node:crypto'
 import { extractBookingIntentFromHistory, chat, MESSENGER_SYSTEM_PROMPT, type BookingIntent, type ChatMessage } from '@/lib/claude'
-import { answerCallbackQuery, sendMessage, type TelegramInlineKeyboardMarkup } from '@/lib/telegram'
+import { answerCallbackQuery, sendChatAction, sendMessage, type TelegramInlineKeyboardMarkup } from '@/lib/telegram'
 import {
   createTelegramBooking,
+  formatDateLabel,
   getMissingTelegramBookingFields,
+  getNextMissingTelegramBookingField,
   prepareTelegramBooking,
+  TELEGRAM_BOOKING_FIELD_KEYS,
+  telegramBookingFieldKeyForLabel,
   type TelegramBookingDraft,
+  type TelegramBookingFieldKey,
   type TelegramBookingFields,
 } from '@/lib/telegram-booking'
+import {
+  AI_UNAVAILABLE_LINE,
+  describeService,
+  deterministicAnswerFor,
+  extractKeywordFields,
+  keyboardForField,
+  looksLikeBookingRequest,
+  looksLikeQuestion,
+  parseFieldCallback,
+  resolveDateToken,
+  serviceKeyboard,
+  SERVICE_PRICE_LINES,
+  type TelegramFieldCallback,
+} from '@/lib/telegram-fallback'
+import { toAsciiDigits } from '@/lib/phone-utils'
 import { supabaseAdmin } from '@/lib/supabase'
 import type { Booking } from '@/types/database'
 import type { InsertMessageLog } from '@/types/database'
@@ -16,6 +36,30 @@ const HISTORY_WINDOW = 10
 const TELEGRAM_CHANNEL = 'telegram' as const
 const CONFIRM_CALLBACK = 'TG_BOOKING_CONFIRM'
 const EDIT_CALLBACK = 'TG_BOOKING_EDIT'
+
+/** Sent when processing fails unexpectedly — the customer is never left without a reply. */
+const FALLBACK_REPLY = 'ခဏစောင့်ပေးပါနော်ရှင်၊ ကျွန်မတို့ team ကနေ ပြန်ဆက်သွယ်ပေးပါမယ်ရှင်။'
+
+/** Photos, stickers and voice notes get this instead of silence. */
+const NON_TEXT_REPLY = 'စာသား (text) နဲ့ပဲ ပြန်ပို့ပေးပါရှင်။ Booking လုပ်ချင်ရင် "အကူခေါ်ချင်တယ်" လို့ ရေးပို့ပြီး ဝန်ဆောင်မှု ရွေးပေးပါ။'
+
+/** One question per field, in the bot's female voice (ကျွန်မ / ရှင် / နော် / ပါ). */
+const FIELD_QUESTIONS: Record<TelegramBookingFieldKey, string> = {
+  service_type: 'ဘယ်ဝန်ဆောင်မှု အမျိုးအစား လိုချင်ပါသလဲရှင်?',
+  date: 'ဘယ်ရက် လိုချင်တာလဲရှင်?',
+  shift: 'ဘယ်အချိန်ဆိုင်း လိုချင်တာလဲရှင်?',
+  township: 'ဘယ်မြို့နယ်မှာ ဝန်ဆောင်မှုယူမလဲရှင်?',
+  address: 'ဝန်ဆောင်မှုပေးမည့် လိပ်စာလေး ပြောပြပေးပါရှင်?',
+  bus_stop: 'အနီးဆုံးကားမှတ်တိုင်လေး ပြောပြပေးပါရှင်?',
+  customer_name: 'အမည်လေး ပြောပြပေးပါရှင်?',
+  phone: 'ဆက်သွယ်ရန် 09 နဲ့ စတဲ့ ဖုန်းနံပါတ်လေး ပြောပြပေးပါရှင်?',
+}
+
+const SHIFT_ACK_LABELS: Record<string, string> = {
+  morning: 'မနက်ဆိုင်း (9AM-12PM)',
+  noon: 'နေ့ဆိုင်း (2PM-5PM)',
+  full_day: 'တစ်နေ့တာ (9AM-5PM)',
+}
 
 export interface TelegramUpdate {
   update_id?: number
@@ -74,10 +118,44 @@ export interface TelegramWebhookDependencies {
   extractIntent: (history: ChatMessage[], text: string) => Promise<BookingIntent | null>
   generateReply: (history: ChatMessage[], text: string) => Promise<string>
   sendReply: (chatId: string, text: string, replyMarkup?: TelegramInlineKeyboardMarkup) => Promise<void>
+  /** Optional: show "typing…" before the reply. A failure here never blocks the reply. */
+  sendChatAction?: (chatId: string) => Promise<void>
   answerCallbackQuery?: (callbackQueryId: string, text?: string) => Promise<void>
   prepareBooking?: (chatId: string, fields: TelegramBookingFields) => Promise<TelegramBookingDraft>
   createBooking?: (customerId: string, draft: TelegramBookingDraft) => Promise<Booking>
   logError: (message: string, context: Record<string, unknown>) => Promise<void>
+}
+
+interface CallbackResult {
+  text: string
+  markup?: TelegramInlineKeyboardMarkup
+  relatedBookingId?: string
+  requestFinalized?: boolean
+}
+
+interface CollectionResult {
+  text: string
+  markup?: TelegramInlineKeyboardMarkup
+  fields: Record<string, unknown>
+  /** True when this function already wrote the fields (confirmation card). */
+  persisted: boolean
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+/** Error logging must never be the reason a customer gets no reply. */
+async function safeLogError(
+  deps: TelegramWebhookDependencies,
+  message: string,
+  context: Record<string, unknown>,
+): Promise<void> {
+  try {
+    await deps.logError(message, context)
+  } catch {
+    /* the reply matters more than the log row */
+  }
 }
 
 function isTelegramStartCommand(text: string): boolean {
@@ -89,12 +167,9 @@ function telegramWelcomeMessage(): string {
     'မင်္ဂလာပါရှင်! မြန်အံ့ Home Service ကနေ ကြိုဆိုပါတယ်ရှင်။',
     '',
     'ဝန်ဆောင်မှုနှင့် ဈေးနှုန်းများ:',
-    '• 3 နာရီ Standard — 50,000 ကျပ်',
-    '• 3 နာရီ VIP — 75,000 ကျပ်',
-    '• 8 နာရီ Standard — ရက်သတ္တပတ်အတွင်း 110,000 ကျပ်၊ စနေ/တနင်္ဂနွေ 135,000 ကျပ်',
-    '• 8 နာရီ VIP — 160,000 ကျပ်',
+    ...SERVICE_PRICE_LINES,
     '',
-    'ဘိုကင်တင်ရန် လိုချင်တဲ့ ဝန်ဆောင်မှုနဲ့ ရက်ကို ပြောပြပေးပါရှင်။',
+    'Booking တင်ချင်ရင် လိုချင်တဲ့ ဝန်ဆောင်မှုကို ရွေးပေးပါရှင်။',
   ].join('\n')
 }
 
@@ -112,6 +187,11 @@ function isActiveBookingRequest(request: TelegramServiceRequest): boolean {
     Object.keys(request.collected_fields_json ?? {}).some((key) => key !== 'awaiting_field')
 }
 
+function isFinalizedRequest(request: TelegramServiceRequest): boolean {
+  return Boolean(request.booking_id) ||
+    ['completed', 'cancelled', 'closed', 'handed_off'].includes(request.conversation_state ?? '')
+}
+
 function externalMessageId(updateId: number): string {
   return `telegram:${updateId}`
 }
@@ -125,6 +205,40 @@ function hasTelegramSecret(provided: string | null, expected: string | undefined
 }
 
 export const verifyTelegramSecret = hasTelegramSecret
+
+// ── Field capture ─────────────────────────────────────────────────────────────
+
+/**
+ * Name and phone from plain text. A question is never stored as a field value.
+ * `awaitingKey` is the field the bot asked for last, if it maps to a known field.
+ */
+function applyContactHeuristics(
+  fields: Record<string, unknown>,
+  messageText: string,
+  awaitingKey: TelegramBookingFieldKey | undefined,
+): void {
+  if (looksLikeQuestion(messageText)) return
+  const text = toAsciiDigits(messageText)
+
+  const phoneMatch = text.match(/(?<!\d)09(?:[\s-]?\d){7,9}(?!\d)/)
+  if (!fields.phone && phoneMatch?.[0]) {
+    fields.phone = phoneMatch[0].replace(/[\s-]/g, '')
+  }
+
+  const withoutPhone = phoneMatch ? text.replace(phoneMatch[0], ' ') : text
+  const nameRemainder = withoutPhone
+    .replace(/(?:အမည်|နာမည်|name)\s*[:：-]?/gi, ' ')
+    .replace(/(?:ဖုန်းနံပါတ်|ဖုန်း|phone)\s*[:：-]?/gi, ' ')
+    .replace(/[၊,၊။:：-]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!fields.customer_name && nameRemainder && (phoneMatch || awaitingKey === 'customer_name')) {
+    fields.customer_name = nameRemainder
+  }
+  if (awaitingKey === 'customer_name' && !fields.customer_name && text.trim()) {
+    fields.customer_name = text.trim().replace(/^(?:အမည်|နာမည်|name)\s*[:：-]?\s*/i, '').trim()
+  }
+}
 
 function mergeIntentFields(
   existing: Record<string, unknown>,
@@ -146,40 +260,60 @@ function mergeIntentFields(
   // otherwise the question text itself would be stored as the customer's name.
   if (isSideQuestionIntent(intent)) return fields
 
-  const phoneMatch = messageText.match(/(?<!\d)09(?:[\s-]?\d){7,9}(?!\d)/)
-  if (!fields.phone && phoneMatch?.[0]) {
-    fields.phone = phoneMatch[0].replace(/[\s-]/g, '')
-  }
-
-  const withoutPhone = phoneMatch ? messageText.replace(phoneMatch[0], ' ') : messageText
-  const nameRemainder = withoutPhone
-    .replace(/(?:အမည်|နာမည်|name)\s*[:：-]?/gi, ' ')
-    .replace(/(?:ဖုန်းနံပါတ်|ဖုန်း|phone)\s*[:：-]?/gi, ' ')
-    .replace(/[၊,၊။:：-]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-  if (!fields.customer_name && nameRemainder && (phoneMatch || fields.awaiting_field === 'customer_name')) {
-    fields.customer_name = nameRemainder
-  }
-  if (fields.awaiting_field === 'customer_name' && !fields.customer_name && messageText.trim()) {
-    fields.customer_name = messageText.trim().replace(/^(?:အမည်|နာမည်|name)\s*[:：-]?\s*/i, '').trim()
-  }
-
+  applyContactHeuristics(fields, messageText, telegramBookingFieldKeyForLabel(existing.awaiting_field))
   return fields
 }
 
 function questionForMissingField(field: string): string {
-  const questions: Record<string, string> = {
-    service_type: 'ဘယ်ဝန်ဆောင်မှု အမျိုးအစား လိုချင်ပါသလဲရှင်?',
-    customer_name: 'Booking အတွက် အမည်လေး ပြောပြပေးပါရှင်?',
-    phone: 'ဆက်သွယ်ရန် 09 နဲ့ စတဲ့ ဖုန်းနံပါတ်လေး ပြောပြပေးပါရှင်?',
-    date: 'ဘယ်ရက် ဝန်ဆောင်မှု လိုချင်ပါသလဲရှင်?',
-    shift: 'ဘယ်အချိန်ဆိုင်း လိုချင်ပါသလဲရှင်? (မနက်ဆိုင်း/နေ့ဆိုင်း)',
-    township: 'ဘယ်မြို့နယ်မှာ ဝန်ဆောင်မှုယူမလဲ ပြောပြပေးပါရှင်?',
-    bus_stop: 'အနီးဆုံးကားမှတ်တိုင်လေး ပြောပြပေးပါရှင်?',
-    address: 'ဝန်ဆောင်မှုပေးမည့် လိပ်စာလေး ပြောပြပေးပါရှင်?',
+  return FIELD_QUESTIONS[field as TelegramBookingFieldKey]
+    ?? `Booking အတွက် ${field} အချက်အလက်လေး ပြောပြပေးပါရှင်?`
+}
+
+// ── Natural-language replies ──────────────────────────────────────────────────
+
+function describeCapturedField(key: TelegramBookingFieldKey, value: string): string {
+  const trimmed = value.trim()
+  switch (key) {
+    case 'service_type':
+      return describeService(trimmed)
+    case 'date':
+      return formatDateLabel(trimmed) || 'ရက်'
+    case 'shift':
+      return SHIFT_ACK_LABELS[trimmed] ?? 'အချိန်ဆိုင်း'
+    case 'township':
+      return trimmed.endsWith('မြို့နယ်') ? trimmed : `${trimmed} မြို့နယ်`
+    case 'address':
+      return trimmed.length <= 50 ? `လိပ်စာ ${trimmed}` : 'လိပ်စာ'
+    case 'bus_stop':
+      return trimmed.length <= 50 ? trimmed : 'အနီးဆုံးကားမှတ်တိုင်'
+    case 'customer_name':
+      return trimmed.length <= 40 ? trimmed : 'အမည်'
+    case 'phone':
+      return `ဖုန်း ${trimmed}`
   }
-  return questions[field] ?? `Booking အတွက် ${field} အချက်အလက်လေး ပြောပြပေးပါရှင်?`
+}
+
+/**
+ * Short line that echoes back what the customer just told us, e.g.
+ * "ဟုတ်ကဲ့ရှင့်၊ 3 နာရီ Standard မှတ်ထားပေးပါမယ်ရှင်။" — empty when nothing new.
+ */
+function acknowledgeCapturedFields(
+  before: Record<string, unknown>,
+  after: Record<string, unknown>,
+): string {
+  const captured: string[] = []
+  for (const key of TELEGRAM_BOOKING_FIELD_KEYS) {
+    const value = after[key]
+    if (typeof value !== 'string' || !value.trim()) continue
+    if (before[key] === value) continue
+    captured.push(describeCapturedField(key, value))
+  }
+  if (!captured.length) return ''
+  return `ဟုတ်ကဲ့ရှင့်၊ ${captured.join('၊ ')} မှတ်ထားပေးပါမယ်ရှင်။`
+}
+
+function withPrefix(prefix: string, text: string): string {
+  return prefix ? `${prefix}\n\n${text}` : text
 }
 
 function callbackKeyboard(): TelegramInlineKeyboardMarkup {
@@ -220,6 +354,140 @@ function parseTextAction(text: string): 'confirm' | 'edit' | null {
   return null
 }
 
+// ── Collection ────────────────────────────────────────────────────────────────
+
+/**
+ * Continue the booking from the fields collected so far: show the confirmation
+ * card when everything is there, otherwise ask the next missing field (with
+ * buttons where the field has fixed choices). The confirmation card is persisted
+ * here; the caller persists every other outcome.
+ */
+interface CollectionInput {
+  serviceRequest: TelegramServiceRequest
+  chatId: string
+  fields: Record<string, unknown>
+  intent: BookingIntent | null
+  /** Answer to a side question, shown before the next question. */
+  prefix: string
+  /** Line that echoes back what the customer just told us. */
+  acknowledgement: string
+}
+
+async function advanceCollection(
+  input: CollectionInput,
+  deps: TelegramWebhookDependencies,
+  context: Record<string, unknown>,
+): Promise<CollectionResult> {
+  const { serviceRequest, chatId, intent, prefix, acknowledgement } = input
+  const collectedFields = input.fields
+  const missingFields = getMissingTelegramBookingFields(collectedFields)
+
+  if (missingFields.length === 0 && deps.prepareBooking) {
+    delete collectedFields.awaiting_field
+    try {
+      const draft = await deps.prepareBooking(chatId, collectedFields)
+      const fields = { ...collectedFields, ...draft.persistedFields }
+      const draftUpdate = await deps.updateServiceRequest(serviceRequest.id, {
+        collected_fields_json: fields,
+        customer_id: draft.customerId,
+        original_extracted_json: intent,
+        conversation_state: 'collecting',
+        ai_reply_count: (serviceRequest.ai_reply_count ?? 0) + 1,
+        last_ai_reply_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+      })
+      if (draftUpdate.error) throw new Error(`Telegram draft update failed: ${draftUpdate.error}`)
+      return { text: withPrefix(prefix, draft.confirmationText), markup: callbackKeyboard(), fields, persisted: true }
+    } catch (error) {
+      await safeLogError(deps, errorMessage(error), { ...context, stage: 'telegram_prepare_booking' })
+      const message = errorMessage(error)
+      const text = message.includes('No workers available')
+        ? 'ဒီရက်နဲ့အချိန်မှာ ဝန်ဆောင်မှုပေးနိုင်မယ့်အဖွဲ့ မရှိသေးပါဘူးရှင်။ အခြားရက်/အချိန် ပြောပြပါနော်။'
+        : 'Booking အချက်အလက် ပြည့်စုံပါပြီရှင်။ ဝန်ဆောင်မှုကို စစ်ဆေးနေပါတယ်၊ ခဏအကြာ ပြန်ကြိုးစားပေးပါနော်။'
+      return { text: withPrefix(prefix, text), fields: collectedFields, persisted: false }
+    }
+  }
+
+  const next = getNextMissingTelegramBookingField(collectedFields)
+  if (!next) {
+    return {
+      text: withPrefix(prefix, 'Booking အချက်အလက် ပြည့်စုံပါပြီရှင်။ ဝန်ဆောင်မှုကို စစ်ဆေးနေပါတယ်၊ ခဏအကြာ ပြန်ကြိုးစားပေးပါနော်။'),
+      fields: collectedFields,
+      persisted: false,
+    }
+  }
+
+  collectedFields.awaiting_field = next.label
+  const question = questionForMissingField(next.key)
+  const lead = [acknowledgement, question].filter(Boolean).join(' ')
+  return { text: withPrefix(prefix, lead), markup: keyboardForField(next.key), fields: collectedFields, persisted: false }
+}
+
+async function persistCollectedFields(
+  serviceRequest: TelegramServiceRequest,
+  fields: Record<string, unknown>,
+  intent: BookingIntent | null,
+  deps: TelegramWebhookDependencies,
+  context: Record<string, unknown>,
+): Promise<void> {
+  const requestUpdate = await deps.updateServiceRequest(serviceRequest.id, {
+    collected_fields_json: fields,
+    original_extracted_json: intent,
+    conversation_state: 'collecting',
+    ai_reply_count: (serviceRequest.ai_reply_count ?? 0) + 1,
+    last_ai_reply_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  })
+  if (requestUpdate.error) {
+    await safeLogError(deps, requestUpdate.error, { ...context, stage: 'update_service_request' })
+  }
+}
+
+/** AI answer to a side question; a canned answer when the AI is unavailable. */
+async function answerSideQuestion(
+  deps: TelegramWebhookDependencies,
+  history: ChatMessage[],
+  messageText: string,
+  context: Record<string, unknown>,
+): Promise<string> {
+  try {
+    return await deps.generateReply(history, messageText)
+  } catch (error) {
+    await safeLogError(deps, errorMessage(error), { ...context, stage: 'telegram_side_question_reply' })
+    return deterministicAnswerFor(messageText)
+  }
+}
+
+async function loadHistory(
+  deps: TelegramWebhookDependencies,
+  chatId: string,
+  context: Record<string, unknown>,
+): Promise<ChatMessage[]> {
+  try {
+    return await deps.loadConversationHistory(chatId)
+  } catch (error) {
+    // History is only context for the AI — the deterministic path does not need it.
+    await safeLogError(deps, errorMessage(error), { ...context, stage: 'telegram_load_history' })
+    return []
+  }
+}
+
+/** "typing…" before the reply. Never blocks or fails the reply. */
+async function showTyping(
+  deps: TelegramWebhookDependencies,
+  chatId: string,
+  context: Record<string, unknown>,
+): Promise<void> {
+  if (!deps.sendChatAction) return
+  try {
+    await deps.sendChatAction(chatId)
+  } catch (error) {
+    await safeLogError(deps, errorMessage(error), { ...context, stage: 'telegram_typing_indicator' })
+  }
+}
+
+// ── Callbacks ─────────────────────────────────────────────────────────────────
+
 async function answerCallback(
   deps: TelegramWebhookDependencies,
   callbackId: string | undefined,
@@ -230,11 +498,73 @@ async function answerCallback(
   try {
     await deps.answerCallbackQuery(callbackId, text)
   } catch (error) {
-    await deps.logError(error instanceof Error ? error.message : String(error), {
+    await safeLogError(deps, errorMessage(error), {
       ...context,
       stage: 'telegram_answer_callback',
     })
   }
+}
+
+/**
+ * Service / shift / date buttons. `parsed` has already passed the payload
+ * whitelist; the tapping user and the request state are checked here.
+ */
+async function handleFieldCallback(
+  callback: NonNullable<TelegramUpdate['callback_query']>,
+  chatId: string,
+  serviceRequest: TelegramServiceRequest,
+  deps: TelegramWebhookDependencies,
+  parsed: TelegramFieldCallback,
+  context: Record<string, unknown>,
+): Promise<CallbackResult> {
+  const callbackUserId = callback.from?.id
+  if (callbackUserId !== undefined && String(callbackUserId) !== chatId) {
+    await answerCallback(deps, callback.id, 'ဒီ booking ကို ပြင်ခွင့် မရှိပါ', { ...context, callback_user_id: String(callbackUserId) })
+    return { text: 'ဒီ button ကို အသုံးပြုခွင့် မရှိပါရှင်' }
+  }
+
+  if (serviceRequest.conversation_state === 'confirming') {
+    await answerCallback(deps, callback.id, 'Booking ကို လုပ်ဆောင်နေပါတယ်', context)
+    return { text: 'Booking အတည်ပြုခြင်းကို လုပ်ဆောင်နေပါတယ်ရှင်' }
+  }
+
+  const value = parsed.field === 'date' ? resolveDateToken(parsed.value) : parsed.value
+  if (!value) {
+    await answerCallback(deps, callback.id, 'မမှန်ကန်တော့ပါ', context)
+    return { text: 'ဒီ button က မမှန်ကန်တော့ပါဘူးရှင်' }
+  }
+
+  let request = serviceRequest
+  if (isFinalizedRequest(request)) {
+    // The previous booking is done — a button tap starts a fresh request, like a new message.
+    const fresh = await deps.createServiceRequest(chatId)
+    if (!fresh?.id) {
+      await answerCallback(deps, callback.id, 'ခဏစောင့်ပေးပါနော်', context)
+      return { text: FALLBACK_REPLY }
+    }
+    request = fresh
+  }
+
+  await answerCallback(deps, callback.id, 'မှတ်ထားပေးပါပြီရှင်', context)
+
+  const before = { ...(request.collected_fields_json ?? {}) }
+  const collectedFields: Record<string, unknown> = { ...before, [parsed.field]: value }
+  const result = await advanceCollection(
+    {
+      serviceRequest: request,
+      chatId,
+      fields: collectedFields,
+      intent: null,
+      prefix: '',
+      acknowledgement: acknowledgeCapturedFields(before, collectedFields),
+    },
+    deps,
+    context,
+  )
+  if (!result.persisted) {
+    await persistCollectedFields(request, result.fields, null, deps, context)
+  }
+  return { text: result.text, markup: result.markup }
 }
 
 async function handleTelegramCallback(
@@ -242,11 +572,7 @@ async function handleTelegramCallback(
   chatId: string,
   serviceRequest: TelegramServiceRequest,
   deps: TelegramWebhookDependencies,
-): Promise<{
-  text: string
-  relatedBookingId?: string
-  requestFinalized?: boolean
-}> {
+): Promise<CallbackResult> {
   const callbackUserId = callback.from?.id
   if (callbackUserId !== undefined && String(callbackUserId) !== chatId) {
     await answerCallback(deps, callback.id, 'ဒီ booking ကို အတည်ပြုခွင့် မရှိပါ', { chat_id: chatId, callback_user_id: String(callbackUserId) })
@@ -255,7 +581,7 @@ async function handleTelegramCallback(
 
   const action = parseCallbackData(callback.data)
   if (!action) {
-    await answerCallback(deps, callback.id, 'မမှန်ကန်သော button ဖြစ်ပါတယ်', { chat_id: chatId, callback_data: callback.data })
+    await answerCallback(deps, callback.id, 'မမှန်ကန်တော့ပါ', { chat_id: chatId, callback_data: callback.data })
     return { text: 'ဒီ button က မမှန်ကန်တော့ပါဘူးရှင်' }
   }
 
@@ -333,6 +659,8 @@ async function handleTelegramCallback(
   }
 }
 
+// ── Update processing ─────────────────────────────────────────────────────────
+
 export async function processTelegramUpdate(
   update: TelegramUpdate,
   deps: TelegramWebhookDependencies
@@ -340,7 +668,9 @@ export async function processTelegramUpdate(
   const message = update.message
   const callback = update.callback_query
   const isCallback = Boolean(callback)
-  if (!callback && (!message || typeof message.text !== 'string')) {
+  // A photo/sticker/voice note still deserves a reply — the customer is never left on read.
+  const isNonText = !callback && Boolean(message) && typeof message?.text !== 'string'
+  if (!callback && !message) {
     return { status: 200, body: { status: 'skipped_non_text' } }
   }
 
@@ -357,6 +687,7 @@ export async function processTelegramUpdate(
   const inboundText = callback?.data ?? message?.text ?? ''
   const externalId = externalMessageId(update.update_id)
   const startedAt = performance.now()
+  const context = { update_id: update.update_id, chat_id: chatId }
 
   if (await deps.findExternalMessage(externalId)) {
     return {
@@ -383,7 +714,7 @@ export async function processTelegramUpdate(
     }
   }
   if (insertResult.error) {
-    await deps.logError(insertResult.error, { stage: 'insert_external_message', update_id: update.update_id })
+    await safeLogError(deps, insertResult.error, { stage: 'insert_external_message', update_id: update.update_id })
     return { status: 500, body: { status: 'error' } }
   }
 
@@ -397,14 +728,14 @@ export async function processTelegramUpdate(
     related_booking_id: null,
   })
   if (inboundLogResult.error) {
-    await deps.logError(inboundLogResult.error, { stage: 'log_inbound', update_id: update.update_id })
+    await safeLogError(deps, inboundLogResult.error, { stage: 'log_inbound', update_id: update.update_id })
     return { status: 500, body: { status: 'error' } }
   }
 
   const serviceRequest =
     (await deps.findServiceRequest(chatId, isCallback)) ?? (await deps.createServiceRequest(chatId))
   if (!serviceRequest?.id) {
-    await deps.logError('Failed to find or create Telegram service request', {
+    await safeLogError(deps, 'Failed to find or create Telegram service request', {
       stage: 'service_request',
       update_id: update.update_id,
       chat_id: chatId,
@@ -412,20 +743,30 @@ export async function processTelegramUpdate(
     return { status: 500, body: { status: 'error' } }
   }
 
-  try {
-    let reply: string
-    let replyMarkup: TelegramInlineKeyboardMarkup | undefined
-    let relatedBookingId: string | null = null
+  await showTyping(deps, chatId, context)
 
+  let reply = FALLBACK_REPLY
+  let replyMarkup: TelegramInlineKeyboardMarkup | undefined
+  let relatedBookingId: string | null = null
+
+  try {
     if (callback) {
-      const callbackResult = await handleTelegramCallback(callback, chatId, serviceRequest, deps)
+      const fieldCallback = parseFieldCallback(callback.data)
+      const callbackResult = fieldCallback
+        ? await handleFieldCallback(callback, chatId, serviceRequest, deps, fieldCallback, context)
+        : await handleTelegramCallback(callback, chatId, serviceRequest, deps)
       reply = callbackResult.text
+      replyMarkup = callbackResult.markup
       relatedBookingId = callbackResult.relatedBookingId ?? null
     } else {
       const messageText = message?.text ?? ''
       const textAction = parseTextAction(messageText)
-      if (isTelegramStartCommand(messageText)) {
+      if (isNonText) {
+        reply = NON_TEXT_REPLY
+        replyMarkup = serviceKeyboard()
+      } else if (isTelegramStartCommand(messageText)) {
         reply = telegramWelcomeMessage()
+        replyMarkup = serviceKeyboard()
       } else if (textAction) {
         const callbackResult = await handleTelegramCallback({
           id: undefined,
@@ -438,118 +779,107 @@ export async function processTelegramUpdate(
       } else {
         const currentFields = { ...(serviceRequest.collected_fields_json ?? {}) }
         const inBookingFlow = isActiveBookingRequest(serviceRequest)
-        const history = await deps.loadConversationHistory(chatId)
+        const history = await loadHistory(deps, chatId, context)
         const currentMissingFields = getMissingTelegramBookingFields(currentFields)
-        const intent = inBookingFlow && currentMissingFields.length === 0
-          ? null
-          : await deps.extractIntent(history, messageText)
+        const needsIntent = !(inBookingFlow && currentMissingFields.length === 0)
 
-        if (!inBookingFlow && !isBookingIntent(intent)) {
-          reply = await deps.generateReply(history, messageText)
-        } else {
-          let collectedFields = mergeIntentFields(currentFields, intent, messageText)
-          const missingFields = getMissingTelegramBookingFields(collectedFields)
+        let intent: BookingIntent | null = null
+        let aiDown = false
+        if (needsIntent) {
+          try {
+            intent = await deps.extractIntent(history, messageText)
+          } catch (error) {
+            aiDown = true
+            await safeLogError(deps, errorMessage(error), { ...context, stage: 'telegram_extract_intent' })
+          }
+        }
+        let chatReplied = false
+        if (!inBookingFlow && !aiDown && !isBookingIntent(intent)) {
+          try {
+            reply = await deps.generateReply(history, messageText)
+            chatReplied = true
+          } catch (error) {
+            aiDown = true
+            await safeLogError(deps, errorMessage(error), { ...context, stage: 'telegram_chat_reply' })
+          }
+        }
 
-          if (missingFields.length === 0 && deps.prepareBooking) {
-            delete collectedFields.awaiting_field
-            try {
-              const draft = await deps.prepareBooking(chatId, collectedFields)
-              collectedFields = { ...collectedFields, ...draft.persistedFields }
-              reply = draft.confirmationText
-              replyMarkup = callbackKeyboard()
-              const draftUpdate = await deps.updateServiceRequest(serviceRequest.id, {
-                collected_fields_json: collectedFields,
-                customer_id: draft.customerId,
-                original_extracted_json: intent,
-                conversation_state: 'collecting',
-                ai_reply_count: (serviceRequest.ai_reply_count ?? 0) + 1,
-                last_ai_reply_at: new Date().toISOString(),
-                updated_at: new Date().toISOString(),
-              })
-              if (draftUpdate.error) throw new Error(`Telegram draft update failed: ${draftUpdate.error}`)
-            } catch (error) {
-              await deps.logError(error instanceof Error ? error.message : String(error), {
-                stage: 'telegram_prepare_booking',
-                update_id: update.update_id,
-                chat_id: chatId,
-              })
-              const errorMessage = error instanceof Error ? error.message : String(error)
-              reply = errorMessage.includes('No workers available')
-                ? 'ဒီရက်နဲ့အချိန်မှာ ဝန်ဆောင်မှုပေးနိုင်မယ့်အဖွဲ့ မရှိသေးပါဘူးရှင်။ အခြားရက်/အချိန် ပြောပြပါနော်။'
-                : 'Booking အချက်အလက် ပြည့်စုံပါပြီရှင်။ ဝန်ဆောင်မှုကို စစ်ဆေးနေပါတယ်၊ ခဏအကြာ ပြန်ကြိုးစားပေးပါနော်။'
+        if (!chatReplied) {
+          const awaitingKey = telegramBookingFieldKeyForLabel(currentFields.awaiting_field)
+          // The AI is down, or extraction returned nothing usable — keywords only.
+          const useKeywords = needsIntent && (aiDown || intent === null)
+          let collectedFields: Record<string, unknown>
+          let answerPrefix = ''
+
+          if (useKeywords) {
+            collectedFields = { ...currentFields, ...extractKeywordFields(messageText, { awaiting: awaitingKey }) }
+            if (looksLikeQuestion(messageText)) {
+              answerPrefix = deterministicAnswerFor(messageText)
+            } else {
+              applyContactHeuristics(collectedFields, messageText, awaitingKey)
             }
           } else {
-            const nextMissingField = missingFields[0]
-            collectedFields = { ...collectedFields, awaiting_field: nextMissingField }
-            const nextQuestion = questionForMissingField(nextMissingField)
-            // A side question mid-collection must not stall the booking: answer it, then keep asking.
-            reply = nextQuestion
+            collectedFields = mergeIntentFields(currentFields, intent, messageText)
             if (isSideQuestionIntent(intent)) {
-              try {
-                reply = `${await deps.generateReply(history, messageText)}\n\n${nextQuestion}`
-              } catch (error) {
-                // AI unavailable — fall back to the next question so collection keeps moving.
-                await deps.logError(error instanceof Error ? error.message : String(error), {
-                  stage: 'telegram_side_question_reply',
-                  update_id: update.update_id,
-                  chat_id: chatId,
-                })
-              }
+              answerPrefix = await answerSideQuestion(deps, history, messageText, context)
             }
           }
 
-          if (!replyMarkup) {
-            const requestUpdate = await deps.updateServiceRequest(serviceRequest.id, {
-              collected_fields_json: collectedFields,
-              original_extracted_json: intent,
-              conversation_state: 'collecting',
-              ai_reply_count: (serviceRequest.ai_reply_count ?? 0) + 1,
-              last_ai_reply_at: new Date().toISOString(),
-              updated_at: new Date().toISOString(),
-            })
-            if (requestUpdate.error) {
-              await deps.logError(requestUpdate.error, { stage: 'update_service_request', update_id: update.update_id })
-            }
+          const acknowledgement = acknowledgeCapturedFields(currentFields, collectedFields)
+          if (useKeywords && !answerPrefix && !inBookingFlow && !acknowledgement && !looksLikeBookingRequest(messageText)) {
+            // AI down, new conversation, nothing that looks like a booking: say so
+            // plainly, then offer the service buttons instead of only asking a question.
+            answerPrefix = AI_UNAVAILABLE_LINE
+          }
+
+          const result = await advanceCollection(
+            { serviceRequest, chatId, fields: collectedFields, intent, prefix: answerPrefix, acknowledgement },
+            deps,
+            context,
+          )
+          reply = result.text
+          replyMarkup = result.markup
+          if (!result.persisted) {
+            await persistCollectedFields(serviceRequest, result.fields, intent, deps, context)
           }
         }
       }
     }
-
-    try {
-      await deps.sendReply(chatId, reply, replyMarkup)
-    } catch (error) {
-      await deps.logError(error instanceof Error ? error.message : String(error), {
-        stage: 'telegram_send_message',
-        update_id: update.update_id,
-        chat_id: chatId,
-      })
-      return { status: 200, body: { status: 'send_failed' } }
-    }
-
-    const outboundLogResult = await deps.logMessage({
-      channel: TELEGRAM_CHANNEL,
-      direction: 'outbound',
-      sender_id: 'bot',
-      recipient_id: chatId,
-      message_text: reply,
-      message_type: replyMarkup ? 'quick_reply' : 'text',
-      related_booking_id: relatedBookingId,
-    })
-    if (outboundLogResult.error) {
-      await deps.logError(outboundLogResult.error, { stage: 'log_outbound', update_id: update.update_id })
-    }
-
-    return {
-      status: 200,
-      body: { status: 'ok', response_time_ms: Math.round(performance.now() - startedAt) },
-    }
   } catch (error) {
-    await deps.logError(error instanceof Error ? error.message : String(error), {
-      stage: 'process_update',
+    // Anything unexpected: log it and still answer the customer.
+    await safeLogError(deps, errorMessage(error), { stage: 'process_update', update_id: update.update_id, chat_id: chatId })
+    reply = FALLBACK_REPLY
+    replyMarkup = undefined
+    relatedBookingId = null
+  }
+
+  try {
+    await deps.sendReply(chatId, reply, replyMarkup)
+  } catch (error) {
+    await safeLogError(deps, errorMessage(error), {
+      stage: 'telegram_send_message',
       update_id: update.update_id,
       chat_id: chatId,
     })
-    return { status: 500, body: { status: 'error' } }
+    return { status: 200, body: { status: 'send_failed' } }
+  }
+
+  const outboundLogResult = await deps.logMessage({
+    channel: TELEGRAM_CHANNEL,
+    direction: 'outbound',
+    sender_id: 'bot',
+    recipient_id: chatId,
+    message_text: reply,
+    message_type: replyMarkup ? 'quick_reply' : 'text',
+    related_booking_id: relatedBookingId,
+  })
+  if (outboundLogResult.error) {
+    await safeLogError(deps, outboundLogResult.error, { stage: 'log_outbound', update_id: update.update_id })
+  }
+
+  return {
+    status: 200,
+    body: { status: 'ok', response_time_ms: Math.round(performance.now() - startedAt) },
   }
 }
 
@@ -644,6 +974,7 @@ export function createSupabaseDependencies(): TelegramWebhookDependencies {
     extractIntent: extractBookingIntentFromHistory,
     generateReply: (history, text) => chat([...history, { role: 'user', content: text }], MESSENGER_SYSTEM_PROMPT),
     sendReply: sendMessage,
+    sendChatAction: (chatId) => sendChatAction(chatId),
     answerCallbackQuery,
     prepareBooking: prepareTelegramBooking,
     async createBooking(customerId, draft) {

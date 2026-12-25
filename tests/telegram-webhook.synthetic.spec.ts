@@ -27,6 +27,8 @@ type State = {
   failAiReply: boolean
   extractCalls: number
   aiReplyCalls: number
+  typingCalls: number
+  callbackAnswers: string[]
 }
 
 const completeFields: Record<string, unknown> = {
@@ -58,6 +60,8 @@ function makeState(fields: Record<string, unknown> = {}): State {
     failAiReply: false,
     extractCalls: 0,
     aiReplyCalls: 0,
+    typingCalls: 0,
+    callbackAnswers: [],
   }
 }
 
@@ -145,7 +149,12 @@ function makeDeps(state: State): TelegramWebhookDependencies {
       state.replies.push(text)
       state.replyMarkups.push(replyMarkup)
     },
-    async answerCallbackQuery() {},
+    async sendChatAction() {
+      state.typingCalls += 1
+    },
+    async answerCallbackQuery(_id, text) {
+      if (text) state.callbackAnswers.push(text)
+    },
     async prepareBooking(_chatId: string, fields: TelegramBookingFields) {
       return { ...draft, persistedFields: { ...fields } }
     },
@@ -506,7 +515,7 @@ test.describe('Telegram webhook synthetic contract', () => {
     expect(state.replies).toHaveLength(1)
   })
 
-  test('non-text updates return 200 without a record', async () => {
+  test('non-text updates still get a reply with service buttons', async () => {
     const state = makeState()
     const result = await processTelegramUpdate(
       { update_id: 987656, message: { message_id: 125, chat: { id: 456789 } } },
@@ -514,8 +523,124 @@ test.describe('Telegram webhook synthetic contract', () => {
     )
 
     expect(result.status).toBe(200)
-    expect(result.body.status).toBe('skipped_non_text')
-    expect(state.records).toHaveLength(0)
-    expect(state.requests).toBe(0)
+    expect(result.body.status).toBe('ok')
+    expect(state.replies).toHaveLength(1)
+    expect(state.replies[0]).toContain('စာသား')
+    expect(state.replyMarkups[0]?.inline_keyboard.flat().length).toBeGreaterThan(0)
+    expect(state.typingCalls).toBe(1)
+  })
+
+  test('AI quota down: every message still gets a reply and keyword booking completes', async () => {
+    const state = makeState()
+    state.failIntentExtraction = true
+    state.failAiReply = true
+    const deps = makeDeps(state)
+    let updateId = 987700
+    const send = (text: string) =>
+      processTelegramUpdate({ update_id: updateId++, message: { chat: { id: 456789 }, text } }, deps)
+
+    // Chitchat with the AI fully down — still answered, never silent.
+    const chitchat = await send('နေကောင်းလား')
+    expect(chitchat.body.status).toBe('ok')
+    expect(state.replies.at(-1)).toContain('ဝန်ဆောင်မှု')
+
+    // Booking request captured by keywords only.
+    await send('8hr vip ယူချင်တယ်')
+    expect(state.fields.service_type).toBe('8hr vip')
+    expect(state.replies.at(-1)).toContain('ရက်')
+
+    await send('မနက်ဖြန်')
+    expect(state.fields.date).toBeTruthy()
+    expect(state.replies.at(-1)).toContain('အချိန်ဆိုင်း')
+
+    await send('မနက်ဆိုင်း')
+    expect(state.fields.shift).toBe('morning')
+    expect(state.replies.at(-1)).toContain('မြို့နယ်')
+
+    await send('ဗဟန်း')
+    expect(state.fields.township).toBe('ဗဟန်း')
+    expect(state.replies.at(-1)).toContain('လိပ်စာ')
+
+    await send('ဗိုလ်ချုပ်လမ်း 12')
+    expect(state.fields.address).toBeTruthy()
+    expect(state.replies.at(-1)).toContain('အနီးဆုံးကားမှတ်တိုင်')
+
+    await send('ရွှေတိဂုံဘုရားမှတ်တိုင်')
+    expect(state.fields.bus_stop).toBeTruthy()
+    expect(state.replies.at(-1)).toContain('အမည်')
+
+    await send('သော်ဇင်အောင်')
+    expect(state.fields.customer_name).toBe('သော်ဇင်အောင်')
+    expect(state.replies.at(-1)).toContain('ဖုန်းနံပါတ်')
+
+    await send('09123456789')
+    expect(state.fields.phone).toBe('09123456789')
+    expect(state.replies.at(-1)).toBe('synthetic confirmation')
+    expect(state.replyMarkups.at(-1)?.inline_keyboard[0]?.[0]?.callback_data).toBe('TG_BOOKING_CONFIRM')
+
+    // Buttons still work while the AI is down.
+    const confirmed = await processTelegramUpdate(callbackUpdate(updateId++), deps)
+    expect(confirmed.body.status).toBe('ok')
+    expect(state.bookingCreates).toBe(1)
+    expect(state.replies.at(-1)).toContain('MA-')
+    expect(state.typingCalls).toBeGreaterThan(0)
+  })
+
+  test('field buttons capture service, date and shift with validation', async () => {
+    const state = makeState()
+    state.intent = { intent: 'booking' }
+    const deps = makeDeps(state)
+
+    const started = await processTelegramUpdate(
+      { update_id: 987710, message: { chat: { id: 456789 }, text: 'အကူခေါ်ချင်တယ်' } },
+      deps,
+    )
+    expect(started.body.status).toBe('ok')
+    const serviceButtons = state.replyMarkups.at(-1)?.inline_keyboard.flat() ?? []
+    expect(serviceButtons.map((b) => b.callback_data)).toContain('TG_FIELD|service|8hr vip')
+    expect(serviceButtons).toHaveLength(4)
+
+    const pickService = await processTelegramUpdate(
+      { update_id: 987711, callback_query: { id: 'cb1', data: 'TG_FIELD|service|8hr vip', from: { id: 456789 }, message: { chat: { id: 456789 } } } },
+      deps,
+    )
+    expect(pickService.body.status).toBe('ok')
+    expect(state.fields.service_type).toBe('8hr vip')
+    expect(state.replies.at(-1)).toContain('ရက်')
+    expect(state.callbackAnswers).toContain('မှတ်ထားပေးပါပြီရှင်')
+
+    const pickDate = await processTelegramUpdate(
+      { update_id: 987712, callback_query: { id: 'cb2', data: 'TG_FIELD|date|tomorrow', from: { id: 456789 }, message: { chat: { id: 456789 } } } },
+      deps,
+    )
+    expect(pickDate.body.status).toBe('ok')
+    expect(state.fields.date).toMatch(/^\d{4}-\d{2}-\d{2}$/)
+    expect(state.replies.at(-1)).toContain('အချိန်ဆိုင်း')
+
+    const pickShift = await processTelegramUpdate(
+      { update_id: 987713, callback_query: { id: 'cb3', data: 'TG_FIELD|shift|noon', from: { id: 456789 }, message: { chat: { id: 456789 } } } },
+      deps,
+    )
+    expect(pickShift.body.status).toBe('ok')
+    expect(state.fields.shift).toBe('noon')
+    expect(state.replies.at(-1)).toContain('မြို့နယ်')
+
+    // Tampered / unknown field payloads are rejected and nothing is stored.
+    const tampered = await processTelegramUpdate(
+      { update_id: 987714, callback_query: { id: 'cb4', data: 'TG_FIELD|service|free-vip', from: { id: 456789 }, message: { chat: { id: 456789 } } } },
+      deps,
+    )
+    expect(tampered.body.status).toBe('ok')
+    expect(state.fields.service_type).toBe('8hr vip')
+    expect(state.replies.at(-1)).toContain('မမှန်ကန်တော့ပါ')
+
+    // A different user cannot drive this chat's buttons.
+    const stranger = await processTelegramUpdate(
+      { update_id: 987715, callback_query: { id: 'cb5', data: 'TG_FIELD|shift|morning', from: { id: 111 }, message: { chat: { id: 456789 } } } },
+      deps,
+    )
+    expect(stranger.body.status).toBe('ok')
+    expect(state.fields.shift).toBe('noon')
+    expect(state.callbackAnswers.at(-1)).toContain('ခွင့် မရှိပါ')
   })
 })

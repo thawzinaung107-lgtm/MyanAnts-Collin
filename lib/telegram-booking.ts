@@ -49,22 +49,50 @@ function numberOrDefault(value: unknown, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value) ? Number(value) : fallback
 }
 
-export function getMissingTelegramBookingFields(fields: TelegramBookingFields): string[] {
-  // Ask order: service → date → shift → township → address/bus_stop → name → phone (last).
-  const required: Array<[keyof TelegramBookingFields, string]> = [
-    ['service_type', 'ဝန်ဆောင်မှု အမျိုးအစား'],
-    ['date', 'ရက်'],
-    ['shift', 'အချိန်ဆိုင်း'],
-    ['township', 'မြို့နယ်'],
-    ['address', 'လိပ်စာ'],
-    ['bus_stop', 'အနီးဆုံးကားမှတ်တိုင်'],
-    ['customer_name', 'အမည်'],
-    ['phone', 'ဖုန်းနံပါတ်'],
-  ]
+export type TelegramBookingFieldKey =
+  | 'service_type'
+  | 'date'
+  | 'shift'
+  | 'township'
+  | 'address'
+  | 'bus_stop'
+  | 'customer_name'
+  | 'phone'
 
-  return required
-    .filter(([key]) => !nonEmptyString(fields[key]))
-    .map(([, label]) => label)
+/** Ask order: service → date → shift → township → address/bus_stop → name → phone (last). */
+const REQUIRED_BOOKING_FIELDS: Array<{ key: TelegramBookingFieldKey; label: string }> = [
+  { key: 'service_type', label: 'ဝန်ဆောင်မှု အမျိုးအစား' },
+  { key: 'date', label: 'ရက်' },
+  { key: 'shift', label: 'အချိန်ဆိုင်း' },
+  { key: 'township', label: 'မြို့နယ်' },
+  { key: 'address', label: 'လိပ်စာ' },
+  { key: 'bus_stop', label: 'အနီးဆုံးကားမှတ်တိုင်' },
+  { key: 'customer_name', label: 'အမည်' },
+  { key: 'phone', label: 'ဖုန်းနံပါတ်' },
+]
+
+export function getMissingTelegramBookingFields(fields: TelegramBookingFields): string[] {
+  return REQUIRED_BOOKING_FIELDS
+    .filter(({ key }) => !nonEmptyString(fields[key]))
+    .map(({ label }) => label)
+}
+
+/** Booking field keys in ask order. */
+export const TELEGRAM_BOOKING_FIELD_KEYS: TelegramBookingFieldKey[] =
+  REQUIRED_BOOKING_FIELDS.map(({ key }) => key)
+
+/** Map a stored `awaiting_field` value (label, or key on older rows) back to its field key. */
+export function telegramBookingFieldKeyForLabel(label: unknown): TelegramBookingFieldKey | undefined {
+  if (typeof label !== 'string') return undefined
+  const trimmed = label.trim()
+  return REQUIRED_BOOKING_FIELDS.find(({ key, label: fieldLabel }) => fieldLabel === trimmed || key === trimmed)?.key
+}
+
+/** The first field still missing, in ask order — `null` when everything is collected. */
+export function getNextMissingTelegramBookingField(
+  fields: TelegramBookingFields,
+): { key: TelegramBookingFieldKey; label: string } | null {
+  return REQUIRED_BOOKING_FIELDS.find(({ key }) => !nonEmptyString(fields[key])) ?? null
 }
 
 async function findTelegramCustomer(chatId: string): Promise<TelegramCustomer | null> {
@@ -139,8 +167,10 @@ export async function getOrCreateTelegramCustomer(
   throw new Error(`Telegram customer creation failed: ${createError?.message ?? 'unknown error'}`)
 }
 
-function formatDateLabel(isoDate: string): string {
+/** "2026-12-26" → "26 December 2026 (Saturday)"; empty string for an invalid date. */
+export function formatDateLabel(isoDate: string): string {
   const date = new Date(`${isoDate}T00:00:00`)
+  if (Number.isNaN(date.getTime())) return ''
   const datePart = date.toLocaleDateString('en-GB', {
     day: 'numeric',
     month: 'long',

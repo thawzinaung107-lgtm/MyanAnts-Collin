@@ -61,6 +61,20 @@ export async function sendMessage(
   }
 }
 
+/**
+ * Show the "typing…" indicator in the customer's chat.
+ * Telegram keeps the action visible for about five seconds.
+ */
+export async function sendChatAction(chatId: string, action: 'typing' = 'typing'): Promise<void> {
+  const responseBody = await telegramRequest<TelegramSendMessageResponse>('sendChatAction', {
+    chat_id: chatId,
+    action,
+  })
+  if (responseBody.ok !== true) {
+    throw new Error(`Telegram sendChatAction failed: ${JSON.stringify(responseBody)}`)
+  }
+}
+
 export async function answerCallbackQuery(callbackQueryId: string, text?: string): Promise<void> {
   const body: Record<string, unknown> = { callback_query_id: callbackQueryId }
   if (text) body.text = text
