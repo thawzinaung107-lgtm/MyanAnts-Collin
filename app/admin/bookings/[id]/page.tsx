@@ -200,7 +200,7 @@ export default function BookingDetailPage() {
       if (fbResult.success) setFeedback(fbResult.data)
       if (b?.customer_id) {
         const addrs = await getCustomerAddresses(b.customer_id)
-        const defaultAddr = addrs.find((a) => a.is_default) ?? addrs[0] ?? null
+        const defaultAddr = addrs.find((a) => a?.address === b?.customer?.address && a?.township === b?.customer?.township)
         setAddressLabel(defaultAddr?.label ?? null)
       }
     } finally {
@@ -454,6 +454,9 @@ export default function BookingDetailPage() {
                     value={booking.customer.township}
                     icon={MapPin}
                   />
+                )}
+                {booking.customer.bus_stop && (
+                  <InfoRow label="ကားမှတ်တိုင်" value={booking.customer.bus_stop} icon={MapPin} />
                 )}
                 {booking.customer.address && (
                   <InfoRow

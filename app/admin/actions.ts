@@ -557,6 +557,7 @@ export type BookingDetailRow = {
     phone: string
     township: string | null
     address: string | null
+    bus_stop?: string | null
   } | null
   service: {
     id: string
@@ -596,6 +597,7 @@ export async function getBookingByIdAction(id: string): Promise<BookingDetailRow
       .select(`
         *,
         customer:customers(id, name, phone, township, address),
+        requests:service_requests(address:collected_fields_json->>address,township:collected_fields_json->>township,bus_stop:collected_fields_json->>bus_stop),
         service:services(id, name, duration_hours, tier),
         assignments:booking_assignments(
           id, worker_id, is_lead, assignment_status, offered_at,
@@ -610,7 +612,15 @@ export async function getBookingByIdAction(id: string): Promise<BookingDetailRow
       console.error('[getBookingByIdAction]', error.message)
       throw new Error(`getBookingByIdAction read failed: ${error.message}`)
     }
-    return data as BookingDetailRow
+    const booking = data as BookingDetailRow
+    // Show the location booked then, even if the customer has since moved.
+    const snapshot = data?.requests?.find((r: { address?: string }) => r?.address)
+    if (snapshot && booking?.customer) {
+      booking.customer.address = snapshot?.address
+      booking.customer.township = snapshot?.township ?? booking.customer?.township
+      booking.customer.bus_stop = snapshot?.bus_stop
+    }
+    return booking
   })
 }
 

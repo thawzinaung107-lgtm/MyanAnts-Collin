@@ -329,6 +329,7 @@ export function BookingsClient({
                         <td className="px-4 py-4">
                           <div className="font-medium text-zinc-900">{row.customer_name ?? '—'}</div>
                           <div className="text-xs text-zinc-400 mt-0.5">{row.customer_phone ?? '—'}</div>
+                          {row.location && <div className="mt-1 max-w-64 whitespace-normal break-words text-xs text-zinc-500">{row.location}</div>}
                         </td>
                         <td className="px-4 py-4">
                           <div className="text-zinc-900">{row.service_type ?? '—'}</div>

@@ -17,6 +17,14 @@ const DEFAULT_BRANCH: Branch = 'yangon'
 
 type TelegramCustomer = Customer & {
   telegram_chat_id?: string | null
+  bus_stop?: string | null
+}
+
+export type TelegramLocation = { township: string; address: string; bus_stop: string }
+export type TelegramProfile = {
+  customer_name?: string
+  phone?: string
+  saved_location?: TelegramLocation
 }
 
 export interface TelegramBookingFields {
@@ -107,6 +115,55 @@ async function findTelegramCustomer(chatId: string): Promise<TelegramCustomer | 
   return (data as TelegramCustomer | null) ?? null
 }
 
+export async function loadTelegramProfile(chatId: string): Promise<TelegramProfile | null> {
+  const customer = await findTelegramCustomer(chatId)
+  if (!customer?.id) return null
+  const { data, error } = await supabaseAdmin.from('customer_addresses')
+    .select('township,address,bus_stop').eq('customer_id', customer?.id).eq('is_default', true)
+    .order('created_at', { ascending: false }).limit(1).maybeSingle()
+  if (error) throw new Error('Default address lookup failed')
+  const location = data ?? customer
+  const profile: TelegramProfile = {}
+  if (customer?.name && customer?.name !== 'Telegram Customer') profile.customer_name = customer?.name
+  if (customer?.phone && !customer?.phone.startsWith('TG-')) profile.phone = customer?.phone
+  if (location?.township && location?.address && location?.bus_stop) {
+    profile.saved_location = { township: location?.township, address: location?.address, bus_stop: location?.bus_stop }
+  }
+  return profile
+}
+
+/** Only a completed booking should change the customer's preferred address. */
+export async function saveTelegramProfile(chatId: string, customerId: string, fields: TelegramBookingFields) {
+  const address = nonEmptyString(fields.address)
+  const township = nonEmptyString(fields.township)
+  const bus_stop = nonEmptyString(fields.bus_stop)
+  const name = nonEmptyString(fields.customer_name)
+  const phone = nonEmptyString(fields.phone)
+  if (!address || !township || !bus_stop) throw new Error('Incomplete booking location')
+  const profile = { address, township, ...(name && { name }), ...(phone && { phone }), updated_at: new Date().toISOString() }
+  const update = (values: typeof profile & { bus_stop?: string }) => supabaseAdmin.from('customers')
+    .update(values).eq('id', customerId).eq('telegram_chat_id', chatId).select('id').single()
+  let result = await update({ ...profile, bus_stop })
+  // Before the additive bus_stop migration, keep the stop on the default address.
+  if (result.error?.code === 'PGRST204' && result.error?.message.includes('bus_stop')) {
+    result = await update(profile)
+  }
+  if (result.error) throw new Error('Customer profile update failed')
+
+  const { data: existing, error } = await supabaseAdmin.from('customer_addresses')
+    .select('id').eq('customer_id', customerId).eq('address', address).eq('township', township)
+    .order('is_default', { ascending: false }).limit(1).maybeSingle()
+  if (error) throw new Error('Saved address lookup failed')
+  const values = { customer_id: customerId, address, township, bus_stop, is_default: true }
+  const saved = existing?.id
+    ? await supabaseAdmin.from('customer_addresses').update(values).eq('id', existing?.id).select('id').single()
+    : await supabaseAdmin.from('customer_addresses').insert(values).select('id').single()
+  if (saved.error || !saved.data?.id) throw new Error('Could not save default address')
+  const { error: resetError } = await supabaseAdmin.from('customer_addresses').update({ is_default: false })
+    .eq('customer_id', customerId).eq('is_default', true).neq('id', saved.data?.id)
+  if (resetError) throw new Error('Could not retire previous default address')
+}
+
 /**
  * Resolve a Telegram chat to the durable customer mapping added for this channel.
  * Existing customers can be linked by their supplied phone before a new stub is made.
@@ -138,7 +195,8 @@ export async function getOrCreateTelegramCustomer(
       const { data: linked, error: linkError } = await supabaseAdmin
         .from('customers')
         .update({ telegram_chat_id: chatId, updated_at: new Date().toISOString() })
-        .eq('id', existing.id)
+        .eq('id', existing?.id)
+        .is('telegram_chat_id', null)
         .select('*')
         .single()
 

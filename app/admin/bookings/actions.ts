@@ -17,6 +17,7 @@ export interface BookingRow {
   created_at: string
   customer_name: string | null
   customer_phone: string | null
+  location: string
   worker_name: string | null
 }
 
@@ -31,6 +32,7 @@ type BookingJoinRow = {
   total_price: number | null
   created_at: string | null
   customer_id: string | null
+  requests?: Array<{ address?: string; township?: string; bus_stop?: string }>
   service:
     | {
         name: string | null
@@ -77,6 +79,7 @@ export async function getBookingsList(options: {
       `
       id, booking_number, status, service_date, shift, branch, payment_status,
       total_price, created_at, customer_id,
+      requests:service_requests(address:collected_fields_json->>address,township:collected_fields_json->>township,bus_stop:collected_fields_json->>bus_stop),
       service:services(name, tier, duration_hours),
       assignments:booking_assignments(
         assignment_status, is_lead,
@@ -100,26 +103,30 @@ export async function getBookingsList(options: {
     query = query.not('payment_status', 'in', '(paid,refunded)')
   }
 
-  const { data: bookings } = await query
+  const { data: bookings, error } = await query
+  if (error) throw new Error(error.message)
   if (!bookings) return { rows: [], total: 0 }
 
   const customerIds = Array.from(
     new Set((bookings as BookingJoinRow[]).map((b) => b?.customer_id).filter(Boolean))
   ) as string[]
 
-  const { data: customers } = customerIds.length
+  const { data: customers, error: customerError } = customerIds.length
     ? await supabaseAdmin
         .from('customers')
-        .select('id, name, phone')
+        .select('id, name, phone, address, township')
         .in('id', customerIds)
-    : { data: [] as Array<{ id: string; name: string | null; phone: string | null }> }
+    : { data: [], error: null }
+  if (customerError) throw new Error(customerError.message)
 
-  const customerMap = new Map((customers ?? []).map((c) => [c.id, c]))
+  const customerMap = new Map((customers ?? []).map((c) => [c?.id, c]))
 
   let rows: BookingRow[] = (bookings as BookingJoinRow[]).map((b) => {
     const service = Array.isArray(b?.service) ? b.service[0] : b?.service
     const customer = b?.customer_id ? customerMap.get(b.customer_id) : null
+    const snapshot = b?.requests?.find(r => r?.address)
     return {
+      location: [snapshot?.address ?? customer?.address, snapshot?.township ?? customer?.township, snapshot?.bus_stop].filter(Boolean).join('၊ '),
       id: String(b?.id ?? ''),
       booking_number: String(b?.booking_number ?? ''),
       status: String(b?.status ?? ''),

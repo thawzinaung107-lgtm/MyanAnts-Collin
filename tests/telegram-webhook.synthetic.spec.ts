@@ -189,6 +189,55 @@ function callbackUpdate(updateId: number, data = 'TG_BOOKING_CONFIRM') {
 }
 
 test.describe('Telegram webhook synthetic contract', () => {
+  for (const choice of ['old', 'new']) {
+    test(`returning chat: greet once, choose ${choice} address and skip known contacts`, async () => {
+      const state = makeState()
+      const deps = makeDeps(state)
+      const location = { township: 'Bahan', address: 'Old street', bus_stop: 'Old stop' }
+      deps.loadProfile = async () => ({ customer_name: 'ကိုထူးဝေကျော်', phone: '09111111111', saved_location: location })
+      const saved: TelegramBookingFields[] = []
+      deps.saveProfile = async (_, __, fields) => { saved.push(fields) }
+      let id = 100
+      const send = (text: string) => processTelegramUpdate({ update_id: id++, message: { chat: { id: 456789 }, text } }, deps)
+      const tap = (data: string) => processTelegramUpdate(callbackUpdate(id++, data), deps)
+      await send('/start')
+      expect(state.replies[0]).toContain('ကိုထူးဝေကျော်၊ ပြန်တွေ့ရတာ')
+      for (const data of ['service|3hr standard', 'date|tomorrow', 'shift|noon']) await tap('TG_FIELD|' + data)
+      expect(state.replies.filter(r => r.includes('ပြန်တွေ့ရတာ'))).toHaveLength(1)
+      expect(state.replies.at(-1)).toContain('Old street')
+      expect(state.replyMarkups.at(-1)?.inline_keyboard.flat()).toHaveLength(2)
+      await tap('TG_ADDR|old|other-request')
+      expect(state.fields.address).toBeUndefined()
+      await tap(`TG_ADDR|${choice}|request-1`)
+      if (choice === 'new') {
+        expect(state.fields.awaiting_field).toBe('မြို့နယ်')
+        state.failIntentExtraction = true
+        await send('လှိုင်')
+        await send('New street')
+        await send('New stop')
+      }
+      expect(state.replies.at(-1)).toContain('synthetic confirmation')
+      expect(saved).toHaveLength(0)
+      await tap('TG_BOOKING_CONFIRM')
+      expect(saved[0]).toMatchObject({
+        customer_name: 'ကိုထူးဝေကျော်', phone: '09111111111',
+        ...(choice === 'new' ? { address: 'New street', bus_stop: 'New stop' } : location),
+      })
+    })
+  }
+
+  test('explicit new contacts reach profile sync and a sync failure never repeats the booking', async () => {
+    const state = makeState(completeFields)
+    const deps = makeDeps(state)
+    let saved: TelegramBookingFields | undefined
+    deps.saveProfile = async (_, __, fields) => { saved = fields; throw new Error('sync failed') }
+    await processTelegramUpdate({ update_id: 120, message: { chat: { id: 456789 }, text: 'နာမည် ကိုသစ် 09222222222' } }, deps)
+    await processTelegramUpdate(callbackUpdate(121), deps)
+    await processTelegramUpdate(callbackUpdate(122), deps)
+    expect(saved).toMatchObject({ customer_name: 'ကိုသစ်', phone: '09222222222' })
+    expect(state.bookingCreates).toBe(1)
+    expect(state.errors).toContain('Customer profile sync failed')
+  })
   test('synthetic flow: /start greets, greeting gets AI reply, booking enters collection', async () => {
     const state = makeState()
     const deps = makeDeps(state)
