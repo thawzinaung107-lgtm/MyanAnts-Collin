@@ -23,6 +23,7 @@ type State = {
   conversationState: string
   bookingCreates: number
   intent: BookingIntent | null
+  failIntentExtraction: boolean
 }
 
 const completeFields: Record<string, unknown> = {
@@ -50,6 +51,7 @@ function makeState(fields: Record<string, unknown> = {}): State {
     conversationState: 'collecting',
     bookingCreates: 0,
     intent: null,
+    failIntentExtraction: false,
   }
 }
 
@@ -124,6 +126,7 @@ function makeDeps(state: State): TelegramWebhookDependencies {
       return true
     },
     async extractIntent(): Promise<BookingIntent | null> {
+      if (state.failIntentExtraction) throw new Error('synthetic extractor failure')
       return state.intent
     },
     async generateReply() {
@@ -185,8 +188,9 @@ test.describe('Telegram webhook synthetic contract', () => {
     expect(performance.now() - started).toBeLessThan(2000)
   })
 
-  test('valid complete booking fields show inline confirmation buttons', async () => {
+  test('valid complete booking fields show buttons without calling AI extraction', async () => {
     const state = makeState(completeFields)
+    state.failIntentExtraction = true
     const result = await processTelegramUpdate(
       { update_id: 987653, message: { chat: { id: 456789 }, text: 'အချက်အလက်အပြည့်ပါ' } },
       makeDeps(state),
@@ -258,7 +262,7 @@ test.describe('Telegram webhook synthetic contract', () => {
     const result = await processTelegramUpdate(
       {
         update_id: 987652,
-        message: { chat: { id: 456789 }, text: 'အတည်ပြုပါတယ်' },
+        message: { chat: { id: 456789 }, text: 'ဟုတ်ပါတယ်' },
       },
       makeDeps(state),
     )

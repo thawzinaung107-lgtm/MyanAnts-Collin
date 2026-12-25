@@ -166,10 +166,17 @@ function parseTextAction(text: string): 'confirm' | 'edit' | null {
   const confirmPhrases = new Set([
     'အတည်ပြုပါတယ်',
     'အတည်ပြုပါသည်',
+    'အတည်ပြုပါ',
+    'အတည်ပြုပေးပါ',
+    'ဟုတ်ပါတယ်',
+    'ဟုတ်ကဲ့',
     'ဟုတ်ကဲ့ အတည်ပြုပါတယ်',
     'confirm',
     'confirm booking',
+    'yes',
     'yes confirm',
+    'ok',
+    'okay',
   ])
   const editPhrases = new Set(['ပြင်ချင်ပါတယ်', 'ပြင်ပါမယ်', 'edit', 'edit booking'])
   if (confirmPhrases.has(normalized)) return 'confirm'
@@ -391,13 +398,13 @@ export async function processTelegramUpdate(
         reply = callbackResult.text
         relatedBookingId = callbackResult.relatedBookingId ?? null
       } else {
-        const history = await deps.loadConversationHistory(chatId)
-        const intent = await deps.extractIntent(history, messageText)
-        let collectedFields = mergeIntentFields(
-          serviceRequest.collected_fields_json ?? {},
-          intent,
-          messageText,
-        )
+        let collectedFields = { ...(serviceRequest.collected_fields_json ?? {}) }
+        let intent: BookingIntent | null = null
+        if (getMissingTelegramBookingFields(collectedFields).length > 0) {
+          const history = await deps.loadConversationHistory(chatId)
+          intent = await deps.extractIntent(history, messageText)
+          collectedFields = mergeIntentFields(collectedFields, intent, messageText)
+        }
         const missingFields = getMissingTelegramBookingFields(collectedFields)
 
         if (missingFields.length === 0 && deps.prepareBooking) {
@@ -423,7 +430,10 @@ export async function processTelegramUpdate(
               update_id: update.update_id,
               chat_id: chatId,
             })
-            reply = await deps.generateReply(history, messageText)
+            const errorMessage = error instanceof Error ? error.message : String(error)
+            reply = errorMessage.includes('No workers available')
+              ? 'ဒီရက်နဲ့အချိန်မှာ ဝန်ဆောင်မှုပေးနိုင်မယ့်အဖွဲ့ မရှိသေးပါဘူးရှင်။ အခြားရက်/အချိန် ပြောပြပေးပါ။'
+              : 'Booking အချက်အလက် ပြည့်စုံပါပြီရှင်။ ဝန်ဆောင်မှုကို စစ်ဆေးနေပါတယ်၊ ခဏအကြာ ပြန်ကြိုးစားပေးပါနော်။'
           }
         } else {
           const nextMissingField = missingFields[0]
