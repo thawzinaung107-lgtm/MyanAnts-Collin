@@ -80,6 +80,33 @@ export interface TelegramWebhookDependencies {
   logError: (message: string, context: Record<string, unknown>) => Promise<void>
 }
 
+function isTelegramStartCommand(text: string): boolean {
+  return /^\/start(?:@\w+)?(?:\s|$)/i.test(text.trim())
+}
+
+function telegramWelcomeMessage(): string {
+  return [
+    'မင်္ဂလာပါရှင်! မြန်အံ့ Home Service ကနေ ကြိုဆိုပါတယ်ရှင်။',
+    '',
+    'ဝန်ဆောင်မှုနှင့် ဈေးနှုန်းများ:',
+    '• 3 နာရီ Standard — 50,000 ကျပ်',
+    '• 3 နာရီ VIP — 75,000 ကျပ်',
+    '• 8 နာရီ Standard — ရက်သတ္တပတ်အတွင်း 110,000 ကျပ်၊ စနေ/တနင်္ဂနွေ 135,000 ကျပ်',
+    '• 8 နာရီ VIP — 160,000 ကျပ်',
+    '',
+    'ဘိုကင်တင်ရန် လိုချင်တဲ့ ဝန်ဆောင်မှုနဲ့ ရက်ကို ပြောပြပေးပါရှင်။',
+  ].join('\n')
+}
+
+function isBookingIntent(intent: BookingIntent | null): boolean {
+  return intent?.intent === 'booking' || intent?.intent === 'rebook'
+}
+
+function isActiveBookingRequest(request: TelegramServiceRequest): boolean {
+  return request.conversation_state === 'collecting' ||
+    Object.keys(request.collected_fields_json ?? {}).some((key) => key !== 'awaiting_field')
+}
+
 function externalMessageId(updateId: number): string {
   return `telegram:${updateId}`
 }
@@ -143,7 +170,7 @@ function questionForMissingField(field: string): string {
     bus_stop: 'အနီးဆုံးကားမှတ်တိုင်လေး ပြောပြပေးပါရှင်?',
     address: 'ဝန်ဆောင်မှုပေးမည့် လိပ်စာလေး ပြောပြပေးပါရှင်?',
   }
-  return questions[field] ?? 'လိုအပ်တဲ့ အချက်အလက်လေး ပြောပြပေးပါရှင်?'
+  return questions[field] ?? `Booking အတွက် ${field} အချက်အလက်လေး ပြောပြပေးပါရှင်?`
 }
 
 function callbackKeyboard(): TelegramInlineKeyboardMarkup {
@@ -388,7 +415,9 @@ export async function processTelegramUpdate(
     } else {
       const messageText = message?.text ?? ''
       const textAction = parseTextAction(messageText)
-      if (textAction) {
+      if (isTelegramStartCommand(messageText)) {
+        reply = telegramWelcomeMessage()
+      } else if (textAction) {
         const callbackResult = await handleTelegramCallback({
           id: undefined,
           data: textAction === 'confirm' ? CONFIRM_CALLBACK : EDIT_CALLBACK,
@@ -398,60 +427,66 @@ export async function processTelegramUpdate(
         reply = callbackResult.text
         relatedBookingId = callbackResult.relatedBookingId ?? null
       } else {
-        let collectedFields = { ...(serviceRequest.collected_fields_json ?? {}) }
-        let intent: BookingIntent | null = null
-        if (getMissingTelegramBookingFields(collectedFields).length > 0) {
-          const history = await deps.loadConversationHistory(chatId)
-          intent = await deps.extractIntent(history, messageText)
-          collectedFields = mergeIntentFields(collectedFields, intent, messageText)
-        }
-        const missingFields = getMissingTelegramBookingFields(collectedFields)
+        const currentFields = { ...(serviceRequest.collected_fields_json ?? {}) }
+        const inBookingFlow = isActiveBookingRequest(serviceRequest)
+        const history = await deps.loadConversationHistory(chatId)
+        const currentMissingFields = getMissingTelegramBookingFields(currentFields)
+        const intent = inBookingFlow && currentMissingFields.length === 0
+          ? null
+          : await deps.extractIntent(history, messageText)
 
-        if (missingFields.length === 0 && deps.prepareBooking) {
-          delete collectedFields.awaiting_field
-          try {
-            const draft = await deps.prepareBooking(chatId, collectedFields)
-            collectedFields = { ...collectedFields, ...draft.persistedFields }
-            reply = draft.confirmationText
-            replyMarkup = callbackKeyboard()
-            const draftUpdate = await deps.updateServiceRequest(serviceRequest.id, {
+        if (!inBookingFlow && !isBookingIntent(intent)) {
+          reply = await deps.generateReply(history, messageText)
+        } else {
+          let collectedFields = mergeIntentFields(currentFields, intent, messageText)
+          const missingFields = getMissingTelegramBookingFields(collectedFields)
+
+          if (missingFields.length === 0 && deps.prepareBooking) {
+            delete collectedFields.awaiting_field
+            try {
+              const draft = await deps.prepareBooking(chatId, collectedFields)
+              collectedFields = { ...collectedFields, ...draft.persistedFields }
+              reply = draft.confirmationText
+              replyMarkup = callbackKeyboard()
+              const draftUpdate = await deps.updateServiceRequest(serviceRequest.id, {
+                collected_fields_json: collectedFields,
+                customer_id: draft.customerId,
+                original_extracted_json: intent,
+                conversation_state: 'collecting',
+                ai_reply_count: (serviceRequest.ai_reply_count ?? 0) + 1,
+                last_ai_reply_at: new Date().toISOString(),
+                updated_at: new Date().toISOString(),
+              })
+              if (draftUpdate.error) throw new Error(`Telegram draft update failed: ${draftUpdate.error}`)
+            } catch (error) {
+              await deps.logError(error instanceof Error ? error.message : String(error), {
+                stage: 'telegram_prepare_booking',
+                update_id: update.update_id,
+                chat_id: chatId,
+              })
+              const errorMessage = error instanceof Error ? error.message : String(error)
+              reply = errorMessage.includes('No workers available')
+                ? 'ဒီရက်နဲ့အချိန်မှာ ဝန်ဆောင်မှုပေးနိုင်မယ့်အဖွဲ့ မရှိသေးပါဘူးရှင်။ အခြားရက်/အချိန် ပြောပြပါနော်။'
+                : 'Booking အချက်အလက် ပြည့်စုံပါပြီရှင်။ ဝန်ဆောင်မှုကို စစ်ဆေးနေပါတယ်၊ ခဏအကြာ ပြန်ကြိုးစားပေးပါနော်။'
+            }
+          } else {
+            const nextMissingField = missingFields[0]
+            collectedFields = { ...collectedFields, awaiting_field: nextMissingField }
+            reply = questionForMissingField(nextMissingField)
+          }
+
+          if (!replyMarkup) {
+            const requestUpdate = await deps.updateServiceRequest(serviceRequest.id, {
               collected_fields_json: collectedFields,
-              customer_id: draft.customerId,
               original_extracted_json: intent,
               conversation_state: 'collecting',
               ai_reply_count: (serviceRequest.ai_reply_count ?? 0) + 1,
               last_ai_reply_at: new Date().toISOString(),
               updated_at: new Date().toISOString(),
             })
-            if (draftUpdate.error) throw new Error(`Telegram draft update failed: ${draftUpdate.error}`)
-          } catch (error) {
-            await deps.logError(error instanceof Error ? error.message : String(error), {
-              stage: 'telegram_prepare_booking',
-              update_id: update.update_id,
-              chat_id: chatId,
-            })
-            const errorMessage = error instanceof Error ? error.message : String(error)
-            reply = errorMessage.includes('No workers available')
-              ? 'ဒီရက်နဲ့အချိန်မှာ ဝန်ဆောင်မှုပေးနိုင်မယ့်အဖွဲ့ မရှိသေးပါဘူးရှင်။ အခြားရက်/အချိန် ပြောပြပေးပါ။'
-              : 'Booking အချက်အလက် ပြည့်စုံပါပြီရှင်။ ဝန်ဆောင်မှုကို စစ်ဆေးနေပါတယ်၊ ခဏအကြာ ပြန်ကြိုးစားပေးပါနော်။'
-          }
-        } else {
-          const nextMissingField = missingFields[0]
-          collectedFields = { ...collectedFields, awaiting_field: nextMissingField }
-          reply = questionForMissingField(nextMissingField)
-        }
-
-        if (!replyMarkup) {
-          const requestUpdate = await deps.updateServiceRequest(serviceRequest.id, {
-            collected_fields_json: collectedFields,
-            original_extracted_json: intent,
-            conversation_state: 'collecting',
-            ai_reply_count: (serviceRequest.ai_reply_count ?? 0) + 1,
-            last_ai_reply_at: new Date().toISOString(),
-            updated_at: new Date().toISOString(),
-          })
-          if (requestUpdate.error) {
-            await deps.logError(requestUpdate.error, { stage: 'update_service_request', update_id: update.update_id })
+            if (requestUpdate.error) {
+              await deps.logError(requestUpdate.error, { stage: 'update_service_request', update_id: update.update_id })
+            }
           }
         }
       }

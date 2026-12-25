@@ -24,6 +24,8 @@ type State = {
   bookingCreates: number
   intent: BookingIntent | null
   failIntentExtraction: boolean
+  extractCalls: number
+  aiReplyCalls: number
 }
 
 const completeFields: Record<string, unknown> = {
@@ -48,10 +50,12 @@ function makeState(fields: Record<string, unknown> = {}): State {
     requests: Object.keys(fields).length > 0 ? 1 : 0,
     fields: { ...fields },
     bookingId: null,
-    conversationState: 'collecting',
+    conversationState: Object.keys(fields).length > 0 ? 'collecting' : 'new',
     bookingCreates: 0,
     intent: null,
     failIntentExtraction: false,
+    extractCalls: 0,
+    aiReplyCalls: 0,
   }
 }
 
@@ -93,7 +97,7 @@ function makeDeps(state: State): TelegramWebhookDependencies {
       state.records.push(entry)
       return {}
     },
-    async findServiceRequest() {
+    async findServiceRequest(_chatId, includeClosed) {
       return state.requests
         ? {
             id: 'request-1',
@@ -126,10 +130,12 @@ function makeDeps(state: State): TelegramWebhookDependencies {
       return true
     },
     async extractIntent(): Promise<BookingIntent | null> {
+      state.extractCalls += 1
       if (state.failIntentExtraction) throw new Error('synthetic extractor failure')
       return state.intent
     },
     async generateReply() {
+      state.aiReplyCalls += 1
       return 'synthetic reply'
     },
     async sendReply(_chatId, text, replyMarkup) {
@@ -166,6 +172,68 @@ function callbackUpdate(updateId: number, data = 'TG_BOOKING_CONFIRM') {
 }
 
 test.describe('Telegram webhook synthetic contract', () => {
+  test('synthetic flow: /start greets, greeting gets AI reply, booking enters collection', async () => {
+    const state = makeState()
+    const deps = makeDeps(state)
+
+    const started = await processTelegramUpdate(
+      { update_id: 987640, message: { chat: { id: 456789 }, text: '/start' } },
+      deps,
+    )
+    expect(started.body.status).toBe('ok')
+    expect(state.replies[0]).toContain('မင်္ဂလာပါရှင်')
+    expect(state.replies[0]).toContain('50,000')
+    expect(state.aiReplyCalls).toBe(0)
+
+    const greeted = await processTelegramUpdate(
+      { update_id: 987641, message: { chat: { id: 456789 }, text: 'ရှိလား' } },
+      deps,
+    )
+    expect(greeted.body.status).toBe('ok')
+    expect(state.replies[1]).toBe('synthetic reply')
+    expect(state.aiReplyCalls).toBe(1)
+
+    state.intent = { intent: 'booking', service_type: '3hr standard' }
+    const booking = await processTelegramUpdate(
+      { update_id: 987642, message: { chat: { id: 456789 }, text: 'အကူခေါ်ချင်လို့' } },
+      deps,
+    )
+    expect(booking.body.status).toBe('ok')
+    expect(state.replies[2]).toContain('အမည်')
+    expect(state.replies[2]).not.toBe('synthetic reply')
+    expect(state.fields.awaiting_field).toBe('အမည်')
+  })
+
+  test('new text after completed conversation starts a fresh request', async () => {
+    const state = makeState(completeFields)
+    state.bookingId = 'booking-old'
+    state.conversationState = 'completed'
+    const deps = makeDeps(state)
+    const originalFind = deps.findServiceRequest
+    deps.findServiceRequest = async (chatId, includeClosed) => {
+      if (includeClosed) return originalFind(chatId, includeClosed)
+      return null
+    }
+    deps.createServiceRequest = async () => {
+      state.requests += 1
+      state.fields = {}
+      state.bookingId = null
+      state.conversationState = 'new'
+      return { id: `request-${state.requests}`, ai_reply_count: 0, collected_fields_json: {} }
+    }
+    state.intent = null
+
+    const result = await processTelegramUpdate(
+      { update_id: 987639, message: { chat: { id: 456789 }, text: 'စျေးနှုန်း သိချင်ပါတယ်' } },
+      deps,
+    )
+
+    expect(result.body.status).toBe('ok')
+    expect(state.requests).toBe(2)
+    expect(state.replies[0]).toBe('synthetic reply')
+    expect(state.bookingId).toBeNull()
+  })
+
   test('valid secret processes a text update and records a reply', async () => {
     const state = makeState()
     const started = performance.now()
