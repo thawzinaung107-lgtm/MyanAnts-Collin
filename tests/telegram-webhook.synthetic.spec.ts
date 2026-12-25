@@ -9,11 +9,13 @@ import {
 import type { BookingIntent } from '../lib/claude'
 import type { InsertMessageLog, Booking } from '../types/database'
 import type { TelegramBookingDraft, TelegramBookingFields } from '../lib/telegram-booking'
+import type { TelegramInlineKeyboardMarkup } from '../lib/telegram'
 
 type State = {
   externalIds: Set<string>
   records: InsertMessageLog[]
   replies: string[]
+  replyMarkups: Array<TelegramInlineKeyboardMarkup | undefined>
   errors: string[]
   requests: number
   fields: Record<string, unknown>
@@ -39,6 +41,7 @@ function makeState(fields: Record<string, unknown> = {}): State {
     externalIds: new Set(),
     records: [],
     replies: [],
+    replyMarkups: [],
     errors: [],
     requests: Object.keys(fields).length > 0 ? 1 : 0,
     fields: { ...fields },
@@ -124,8 +127,9 @@ function makeDeps(state: State): TelegramWebhookDependencies {
     async generateReply() {
       return 'synthetic reply'
     },
-    async sendReply(_chatId, text) {
+    async sendReply(_chatId, text, replyMarkup) {
       state.replies.push(text)
+      state.replyMarkups.push(replyMarkup)
     },
     async answerCallbackQuery() {},
     async prepareBooking(_chatId: string, fields: TelegramBookingFields) {
@@ -189,6 +193,10 @@ test.describe('Telegram webhook synthetic contract', () => {
     expect(result.body.status).toBe('ok')
     expect(state.bookingCreates).toBe(0)
     expect(state.replies[0]).toBe('synthetic confirmation')
+    expect(state.replyMarkups[0]?.inline_keyboard[0]?.map((button) => button.text)).toEqual([
+      'အတည်ပြုပါတယ်',
+      'ပြင်ချင်ပါတယ်',
+    ])
   })
 
   test('confirm callback creates exactly one booking and sets completed state', async () => {
@@ -216,6 +224,22 @@ test.describe('Telegram webhook synthetic contract', () => {
     expect(state.replies[1]).toContain('Booking ရှိပြီးသား')
   })
 
+  test('text confirmation is accepted as a fallback', async () => {
+    const state = makeState(completeFields)
+    const result = await processTelegramUpdate(
+      {
+        update_id: 987652,
+        message: { chat: { id: 456789 }, text: 'အတည်ပြုပါတယ်' },
+      },
+      makeDeps(state),
+    )
+
+    expect(result.body.status).toBe('ok')
+    expect(state.bookingCreates).toBe(1)
+    expect(state.bookingId).toBe('booking-1')
+    expect(state.conversationState).toBe('completed')
+  })
+
   test('incomplete fields do not create a booking', async () => {
     const state = makeState({ service_type: '3hr standard', date: '2027-01-15' })
     const result = await processTelegramUpdate(callbackUpdate(987653), makeDeps(state))
@@ -224,6 +248,7 @@ test.describe('Telegram webhook synthetic contract', () => {
     expect(state.bookingCreates).toBe(0)
     expect(state.bookingId).toBeNull()
     expect(state.replies[0]).toContain('အချိန်ဆိုင်း')
+    expect(state.replies[0]).toContain('အမည်')
   })
 
   test('unknown callback data does not create a booking', async () => {

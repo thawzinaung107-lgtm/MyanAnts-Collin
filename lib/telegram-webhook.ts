@@ -127,6 +127,22 @@ function parseCallbackData(data: unknown): 'confirm' | 'edit' | null {
   return null
 }
 
+function parseTextAction(text: string): 'confirm' | 'edit' | null {
+  const normalized = text.trim().toLowerCase().replace(/[.!?၊။]/g, '').replace(/\s+/g, ' ')
+  const confirmPhrases = new Set([
+    'အတည်ပြုပါတယ်',
+    'အတည်ပြုပါသည်',
+    'ဟုတ်ကဲ့ အတည်ပြုပါတယ်',
+    'confirm',
+    'confirm booking',
+    'yes confirm',
+  ])
+  const editPhrases = new Set(['ပြင်ချင်ပါတယ်', 'ပြင်ပါမယ်', 'edit', 'edit booking'])
+  if (confirmPhrases.has(normalized)) return 'confirm'
+  if (editPhrases.has(normalized)) return 'edit'
+  return null
+}
+
 async function answerCallback(
   deps: TelegramWebhookDependencies,
   callbackId: string | undefined,
@@ -329,8 +345,20 @@ export async function processTelegramUpdate(
       reply = callbackResult.text
       relatedBookingId = callbackResult.relatedBookingId ?? null
     } else {
+      const messageText = message?.text ?? ''
+      const textAction = parseTextAction(messageText)
+      if (textAction) {
+        const callbackResult = await handleTelegramCallback({
+          id: undefined,
+          data: textAction === 'confirm' ? CONFIRM_CALLBACK : EDIT_CALLBACK,
+          from: { id: chatId },
+          message: { chat: { id: chatId } },
+        }, chatId, serviceRequest, deps)
+        reply = callbackResult.text
+        relatedBookingId = callbackResult.relatedBookingId ?? null
+      } else {
       const history = await deps.loadConversationHistory(chatId)
-      const intent = await deps.extractIntent(history, message?.text ?? '')
+      const intent = await deps.extractIntent(history, messageText)
       let collectedFields = mergeIntentFields(serviceRequest.collected_fields_json ?? {}, intent)
       const missingFields = getMissingTelegramBookingFields(collectedFields)
 
@@ -356,10 +384,10 @@ export async function processTelegramUpdate(
             update_id: update.update_id,
             chat_id: chatId,
           })
-          reply = await deps.generateReply(history, message?.text ?? '')
+          reply = await deps.generateReply(history, messageText)
         }
       } else {
-        reply = await deps.generateReply(history, message?.text ?? '')
+        reply = `Booking အတည်ပြုမီ ${missingFields.join('၊ ')} ပြောပြပေးပါရှင်`
       }
 
       if (!replyMarkup) {
@@ -374,6 +402,7 @@ export async function processTelegramUpdate(
         if (requestUpdate.error) {
           await deps.logError(requestUpdate.error, { stage: 'update_service_request', update_id: update.update_id })
         }
+      }
       }
     }
 
