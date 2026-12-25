@@ -67,7 +67,7 @@ export default function PaymentConfirmCard({
             </p>
           )}
           <p className="text-xs text-zinc-500">
-            ပမာဏ: {formatMMK(totalPrice)} ကျပ်
+            ပမာဏ: {formatMMK(totalPrice)}
           </p>
           {confirmedDate && (
             <p className="text-xs text-zinc-400">{confirmedDate}</p>
@@ -126,7 +126,7 @@ export default function PaymentConfirmCard({
       <div>
         <label className="block text-xs text-zinc-500 mb-1.5">ပေးချေရမည့် ပမာဏ</label>
         <div className="px-3 py-2 border border-zinc-200 rounded-lg bg-zinc-50 text-sm font-semibold text-zinc-800">
-          {formatMMK(totalPrice)} ကျပ်
+          {formatMMK(totalPrice)}
         </div>
       </div>
 
