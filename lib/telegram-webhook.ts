@@ -96,20 +96,54 @@ export const verifyTelegramSecret = hasTelegramSecret
 
 function mergeIntentFields(
   existing: Record<string, unknown>,
-  intent: BookingIntent | null
+  intent: BookingIntent | null,
+  messageText = '',
 ): Record<string, unknown> {
-  if (!intent) return existing
   const fields: Record<string, unknown> = { ...existing }
-  if (intent.service_type) fields.service_type = intent.service_type
-  if (intent.date) fields.date = intent.date
-  if (intent.shift) fields.shift = intent.shift
-  if (intent.township) fields.township = intent.township
-  if (intent.bus_stop) fields.bus_stop = intent.bus_stop
-  if (intent.address) fields.address = intent.address
-  if (intent.team_size) fields.team_size = intent.team_size
-  if (intent.customer_name) fields.customer_name = intent.customer_name
-  if (intent.phone) fields.phone = intent.phone
+  if (intent?.service_type) fields.service_type = intent.service_type
+  if (intent?.date) fields.date = intent.date
+  if (intent?.shift) fields.shift = intent.shift
+  if (intent?.township) fields.township = intent.township
+  if (intent?.bus_stop) fields.bus_stop = intent.bus_stop
+  if (intent?.address) fields.address = intent.address
+  if (intent?.team_size) fields.team_size = intent.team_size
+  if (intent?.customer_name) fields.customer_name = intent.customer_name
+  if (intent?.phone) fields.phone = intent.phone
+
+  const phoneMatch = messageText.match(/(?<!\d)09(?:[\s-]?\d){7,9}(?!\d)/)
+  if (!fields.phone && phoneMatch?.[0]) {
+    fields.phone = phoneMatch[0].replace(/[\s-]/g, '')
+  }
+
+  const withoutPhone = phoneMatch ? messageText.replace(phoneMatch[0], ' ') : messageText
+  const nameRemainder = withoutPhone
+    .replace(/(?:အမည်|နာမည်|name)\s*[:：-]?/gi, ' ')
+    .replace(/(?:ဖုန်းနံပါတ်|ဖုန်း|phone)\s*[:：-]?/gi, ' ')
+    .replace(/[၊,၊။:：-]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!fields.customer_name && nameRemainder && (phoneMatch || fields.awaiting_field === 'customer_name')) {
+    fields.customer_name = nameRemainder
+  }
+  if (fields.awaiting_field === 'customer_name' && !fields.customer_name && messageText.trim()) {
+    fields.customer_name = messageText.trim().replace(/^(?:အမည်|နာမည်|name)\s*[:：-]?\s*/i, '').trim()
+  }
+
   return fields
+}
+
+function questionForMissingField(field: string): string {
+  const questions: Record<string, string> = {
+    service_type: 'ဘယ်ဝန်ဆောင်မှု အမျိုးအစား လိုချင်ပါသလဲရှင်?',
+    customer_name: 'Booking အတွက် အမည်လေး ပြောပြပေးပါရှင်?',
+    phone: 'ဆက်သွယ်ရန် 09 နဲ့ စတဲ့ ဖုန်းနံပါတ်လေး ပြောပြပေးပါရှင်?',
+    date: 'ဘယ်ရက် ဝန်ဆောင်မှု လိုချင်ပါသလဲရှင်?',
+    shift: 'ဘယ်အချိန်ဆိုင်း လိုချင်ပါသလဲရှင်? (မနက်ဆိုင်း/နေ့ဆိုင်း)',
+    township: 'ဘယ်မြို့နယ်မှာ ဝန်ဆောင်မှုယူမလဲ ပြောပြပေးပါရှင်?',
+    bus_stop: 'အနီးဆုံးကားမှတ်တိုင်လေး ပြောပြပေးပါရှင်?',
+    address: 'ဝန်ဆောင်မှုပေးမည့် လိပ်စာလေး ပြောပြပေးပါရှင်?',
+  }
+  return questions[field] ?? 'လိုအပ်တဲ့ အချက်အလက်လေး ပြောပြပေးပါရှင်?'
 }
 
 function callbackKeyboard(): TelegramInlineKeyboardMarkup {
@@ -357,52 +391,59 @@ export async function processTelegramUpdate(
         reply = callbackResult.text
         relatedBookingId = callbackResult.relatedBookingId ?? null
       } else {
-      const history = await deps.loadConversationHistory(chatId)
-      const intent = await deps.extractIntent(history, messageText)
-      let collectedFields = mergeIntentFields(serviceRequest.collected_fields_json ?? {}, intent)
-      const missingFields = getMissingTelegramBookingFields(collectedFields)
+        const history = await deps.loadConversationHistory(chatId)
+        const intent = await deps.extractIntent(history, messageText)
+        let collectedFields = mergeIntentFields(
+          serviceRequest.collected_fields_json ?? {},
+          intent,
+          messageText,
+        )
+        const missingFields = getMissingTelegramBookingFields(collectedFields)
 
-      if (missingFields.length === 0 && deps.prepareBooking) {
-        try {
-          const draft = await deps.prepareBooking(chatId, collectedFields)
-          collectedFields = { ...collectedFields, ...draft.persistedFields }
-          reply = draft.confirmationText
-          replyMarkup = callbackKeyboard()
-          const draftUpdate = await deps.updateServiceRequest(serviceRequest.id, {
+        if (missingFields.length === 0 && deps.prepareBooking) {
+          delete collectedFields.awaiting_field
+          try {
+            const draft = await deps.prepareBooking(chatId, collectedFields)
+            collectedFields = { ...collectedFields, ...draft.persistedFields }
+            reply = draft.confirmationText
+            replyMarkup = callbackKeyboard()
+            const draftUpdate = await deps.updateServiceRequest(serviceRequest.id, {
+              collected_fields_json: collectedFields,
+              customer_id: draft.customerId,
+              original_extracted_json: intent,
+              conversation_state: 'collecting',
+              ai_reply_count: (serviceRequest.ai_reply_count ?? 0) + 1,
+              last_ai_reply_at: new Date().toISOString(),
+              updated_at: new Date().toISOString(),
+            })
+            if (draftUpdate.error) throw new Error(`Telegram draft update failed: ${draftUpdate.error}`)
+          } catch (error) {
+            await deps.logError(error instanceof Error ? error.message : String(error), {
+              stage: 'telegram_prepare_booking',
+              update_id: update.update_id,
+              chat_id: chatId,
+            })
+            reply = await deps.generateReply(history, messageText)
+          }
+        } else {
+          const nextMissingField = missingFields[0]
+          collectedFields = { ...collectedFields, awaiting_field: nextMissingField }
+          reply = questionForMissingField(nextMissingField)
+        }
+
+        if (!replyMarkup) {
+          const requestUpdate = await deps.updateServiceRequest(serviceRequest.id, {
             collected_fields_json: collectedFields,
-            customer_id: draft.customerId,
             original_extracted_json: intent,
             conversation_state: 'collecting',
             ai_reply_count: (serviceRequest.ai_reply_count ?? 0) + 1,
             last_ai_reply_at: new Date().toISOString(),
             updated_at: new Date().toISOString(),
           })
-          if (draftUpdate.error) throw new Error(`Telegram draft update failed: ${draftUpdate.error}`)
-        } catch (error) {
-          await deps.logError(error instanceof Error ? error.message : String(error), {
-            stage: 'telegram_prepare_booking',
-            update_id: update.update_id,
-            chat_id: chatId,
-          })
-          reply = await deps.generateReply(history, messageText)
+          if (requestUpdate.error) {
+            await deps.logError(requestUpdate.error, { stage: 'update_service_request', update_id: update.update_id })
+          }
         }
-      } else {
-        reply = `Booking အတည်ပြုမီ ${missingFields.join('၊ ')} ပြောပြပေးပါရှင်`
-      }
-
-      if (!replyMarkup) {
-        const requestUpdate = await deps.updateServiceRequest(serviceRequest.id, {
-          collected_fields_json: collectedFields,
-          original_extracted_json: intent,
-          conversation_state: 'collecting',
-          ai_reply_count: (serviceRequest.ai_reply_count ?? 0) + 1,
-          last_ai_reply_at: new Date().toISOString(),
-          updated_at: new Date().toISOString(),
-        })
-        if (requestUpdate.error) {
-          await deps.logError(requestUpdate.error, { stage: 'update_service_request', update_id: update.update_id })
-        }
-      }
       }
     }
 

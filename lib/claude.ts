@@ -149,7 +149,7 @@ function parseBookingIntentText(text: string): BookingIntent | null {
 
 const INTENT_EXTRACTION_SYSTEM_PROMPT = `Current date: ${new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Yangon' })}
 All dates MUST be in this year. "မနက်ဖြန်" means tomorrow from current date. "ဒီအပတ်" means this week. NEVER use 2025.
-Extract booking/rebook/other intent from the customer message. Identify rebook intent for keywords like ထပ်ခေါ်ချင်, ပုံမှန်အတိုင်း, အရင်လိုပဲ, ပြန်ခေါ်, repeat, re-book. job_apply intent keywords: အလုပ်လျှောက်, ဝန်ထမ်းခေါ်, cleaning job, အလုပ်ရှိလား, part-time လုပ်, apply, CV ပို့, အလုပ်ခေါ်. status_check intent keywords: booking စစ်, status, ဘယ်အဆင့်, ဘာဖြစ်နေလဲ, order စစ်, ငါ့ booking, ဘယ်တော့လာမလဲ. If any required booking fields are missing, write a short natural Myanmar clarifying question in clarifying_question. Extract township, bus_stop (nearest bus stop), and address separately. Respond with valid JSON only.`
+Extract booking/rebook/other intent from the customer message. Identify rebook intent for keywords like ထပ်ခေါ်ချင်, ပုံမှန်အတိုင်း, အရင်လိုပဲ, ပြန်ခေါ်, repeat, re-book. job_apply intent keywords: အလုပ်လျှောက်, ဝန်ထမ်းခေါ်, cleaning job, အလုပ်ရှိလား, part-time လုပ်, apply, CV ပို့, အလုပ်ခေါ်. status_check intent keywords: booking စစ်, status, ဘယ်အဆင့်, ဘာဖြစ်နေလဲ, order စစ်, ငါ့ booking, ဘယ်တော့လာမလဲ. If any required booking fields are missing, write a short natural Myanmar clarifying question in clarifying_question. Extract township, bus_stop (nearest bus stop), and address separately. Extract customer_name and phone whenever present in the customer message. Respond with valid JSON only.`
 
 function intentExtractionUserPrompt(userMessage: string): string {
   return `Customer message: "${userMessage}"
@@ -163,6 +163,8 @@ Respond with JSON:
   "township": "string or null",
   "bus_stop": "string or null",
   "address": "string or null",
+  "customer_name": "string or null",
+  "phone": "string or null",
   "team_size": 1 | 2 | null,
   "clarifying_question": "Myanmar language question for missing fields, or null if all fields present",
   "confidence": 0.0 to 1.0
@@ -188,6 +190,8 @@ const OPENAI_INTENT_SCHEMA = {
         township: { type: ['string', 'null'] },
         bus_stop: { type: ['string', 'null'] },
         address: { type: ['string', 'null'] },
+        customer_name: { type: ['string', 'null'] },
+        phone: { type: ['string', 'null'] },
         team_size: { type: ['integer', 'null'] },
         clarifying_question: { type: ['string', 'null'] },
         confidence: { type: 'number' },
@@ -200,6 +204,8 @@ const OPENAI_INTENT_SCHEMA = {
         'township',
         'bus_stop',
         'address',
+        'customer_name',
+        'phone',
         'team_size',
         'clarifying_question',
         'confidence',

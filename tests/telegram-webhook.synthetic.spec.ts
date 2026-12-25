@@ -22,6 +22,7 @@ type State = {
   bookingId: string | null
   conversationState: string
   bookingCreates: number
+  intent: BookingIntent | null
 }
 
 const completeFields: Record<string, unknown> = {
@@ -48,6 +49,7 @@ function makeState(fields: Record<string, unknown> = {}): State {
     bookingId: null,
     conversationState: 'collecting',
     bookingCreates: 0,
+    intent: null,
   }
 }
 
@@ -122,7 +124,7 @@ function makeDeps(state: State): TelegramWebhookDependencies {
       return true
     },
     async extractIntent(): Promise<BookingIntent | null> {
-      return { intent: 'inquiry' }
+      return state.intent
     },
     async generateReply() {
       return 'synthetic reply'
@@ -197,6 +199,33 @@ test.describe('Telegram webhook synthetic contract', () => {
       'အတည်ပြုပါတယ်',
       'ပြင်ချင်ပါတယ်',
     ])
+  })
+
+  test('name and phone text fills fields, shows buttons, then confirms one booking', async () => {
+    const fields = { ...completeFields }
+    delete fields.customer_name
+    delete fields.phone
+    fields.awaiting_field = 'customer_name'
+    const state = makeState(fields)
+    const deps = makeDeps(state)
+
+    const collected = await processTelegramUpdate(
+      {
+        update_id: 987649,
+        message: { chat: { id: 456789 }, text: 'မောင်မောင် 09 123 456 789' },
+      },
+      deps,
+    )
+
+    expect(collected.body.status).toBe('ok')
+    expect(state.fields.customer_name).toBe('မောင်မောင်')
+    expect(state.fields.phone).toBe('09123456789')
+    expect(state.replyMarkups[0]?.inline_keyboard[0]?.[0]?.callback_data).toBe('TG_BOOKING_CONFIRM')
+
+    const confirmed = await processTelegramUpdate(callbackUpdate(987648), deps)
+    expect(confirmed.body.status).toBe('ok')
+    expect(state.bookingCreates).toBe(1)
+    expect(state.bookingId).toBe('booking-1')
   })
 
   test('confirm callback creates exactly one booking and sets completed state', async () => {
