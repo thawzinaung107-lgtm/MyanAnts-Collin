@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useMemo } from 'react'
 import { useRouter } from 'next/navigation'
+import Link from 'next/link'
 import {
   Users,
   Plus,
@@ -26,6 +27,7 @@ import {
   toggleWorkerStatusAction,
 } from '../actions'
 import { tierLabel } from '@/lib/admin-formatters'
+import { validDate } from '@/app/admin/worker-schedule/schedule'
 import type { Worker } from '@/types/database'
 import RowMenu from '../components/RowMenu'
 
@@ -716,14 +718,20 @@ export default function WorkersPage() {
     return () => clearTimeout(t)
   }, [toast])
 
-  async function loadData() {
+  async function loadData(editor?: string | null) {
     try {
       const [ws, avail] = await Promise.all([
         getWorkers(),
-        getWorkerAvailabilityToday(),
+        getWorkerAvailabilityToday().catch(() => null),
       ])
       setWorkers((ws as Worker[]) ?? [])
       setAvailability(avail)
+      if (editor === 'new') setShowAddModal(true)
+      else if (editor) {
+        const worker = ws?.find(w => w?.id === editor)
+        if (worker) setEditWorker(worker as Worker)
+        else setToast({ type: 'error', msg: 'Worker မတွေ့ပါ' })
+      }
     } catch (err) {
       console.error('[WorkersPage] Failed to load data:', err)
     } finally {
@@ -732,9 +740,16 @@ export default function WorkersPage() {
   }
 
   useEffect(() => {
-    loadData()
+    loadData(new URLSearchParams(window.location.search).get('edit'))
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  function closeEditor() {
+    setShowAddModal(false)
+    setEditWorker(null)
+    const date = new URLSearchParams(window.location.search).get('schedule')
+    if (date && validDate(date)) router.replace(`/admin/worker-schedule?date=${date}`)
+  }
 
   const filtered = useMemo(() => {
     return workers.filter((w) => {
@@ -784,7 +799,7 @@ export default function WorkersPage() {
 
   return (
     <>
-      <div className="max-w-[1600px] mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-6">
+      <div className="max-w-[1600px] mx-auto px-4 sm:px-6 lg:px-8 pt-16 md:pt-8 pb-8 space-y-6">
 
         {/* ── Toast ── */}
         {toast && (
@@ -804,11 +819,14 @@ export default function WorkersPage() {
         )}
 
         {/* ── A) Header ── */}
-        <div className="flex items-center justify-between">
+        <div className="flex items-center flex-wrap gap-3">
           <div>
             <h1 className="text-xl font-bold text-zinc-900">Workers</h1>
             <p className="text-sm text-zinc-500 mt-0.5">Worker စီမံခန့်ခွဲမှု</p>
           </div>
+          <Link href="/admin/worker-schedule" className="ml-auto text-sm font-medium text-emerald-700 hover:underline">
+            Worker Schedule
+          </Link>
           <button
             onClick={() => setShowAddModal(true)}
             className="text-sm bg-[#29b672] hover:bg-[#34c47e] text-white font-medium
@@ -837,9 +855,9 @@ export default function WorkersPage() {
               accent="border-l-green-400"
             />
             <WorkerStatCard
-              label="ယနေ့ Available"
+              label="ယနေ့ Schedule"
               value={availability?.available ?? '—'}
-              sub="work status: available"
+              sub="အနည်းဆုံး 1 ဆိုင်းရှိသူ"
               icon={<CheckCircle2 className="w-4 h-4" />}
               accent="border-l-emerald-400"
             />
@@ -1098,7 +1116,7 @@ export default function WorkersPage() {
       {/* Add Worker Modal */}
       {showAddModal && (
         <AddWorkerModal
-          onClose={() => setShowAddModal(false)}
+          onClose={closeEditor}
           onSuccess={() => loadData()}
         />
       )}
@@ -1107,7 +1125,7 @@ export default function WorkersPage() {
       {editWorker && (
         <EditWorkerDrawer
           worker={editWorker}
-          onClose={() => setEditWorker(null)}
+          onClose={closeEditor}
           onSuccess={() => loadData()}
         />
       )}

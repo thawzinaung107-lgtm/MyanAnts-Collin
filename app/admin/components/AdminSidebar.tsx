@@ -7,6 +7,7 @@ import { usePathname, useRouter } from 'next/navigation'
 import {
   ChevronDown,
   CalendarDays,
+  CalendarClock,
   CreditCard,
   LayoutDashboard,
   Users,
@@ -36,6 +37,7 @@ const navItems = [
 const opsNavItems = [
   { href: '/admin/feedback', label: 'Feedback', icon: MessageSquare },
   { href: '/admin/workers', label: 'Workers', icon: Users },
+  { href: '/admin/worker-schedule', label: 'Worker Schedule', icon: CalendarClock },
   { href: '/admin/ops-tasks', label: 'Ops Tasks', icon: ClipboardCheck },
   { href: '/admin/payroll', label: 'Payroll', icon: Wallet },
   { href: '/admin/pricing', label: 'Pricing', icon: DollarSign },

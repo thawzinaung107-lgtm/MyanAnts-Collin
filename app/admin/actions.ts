@@ -9,6 +9,8 @@ import { logRequestEvent } from '@/lib/logRequestEvent'
 import { sendCustomerMessage } from '@/lib/send-customer-message'
 import { sendMessage as sendTelegramMessage } from '@/lib/telegram'
 import { withRetry } from '@/lib/supabase-retry'
+import { yangonToday } from '@/lib/telegram-fallback'
+import { days, monday, toGrid } from '@/app/admin/worker-schedule/schedule'
 import {
   calcCancellationFee,
   createBooking,
@@ -322,35 +324,21 @@ export async function getWorkerAvailabilityToday(): Promise<{
     .select('id')
     .eq('employment_status', 'active')
 
-  if (wErr) return { available: 0, total: 0 }
+  if (wErr) throw new Error('Worker စာရင်း ဖတ်မရပါ')
   const total = activeWorkers?.length ?? 0
   if (total === 0) return { available: 0, total: 0 }
 
-  // Determine today's day name for weekly schedule lookup
-  const today = new Date()
-  const dayNames = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat']
-  const todayDay = dayNames[today.getDay()]
-
-  // Monday of current week
-  const daysFromMonday = today.getDay() === 0 ? 6 : today.getDay() - 1
-  const monday = new Date(today)
-  monday.setDate(today.getDate() - daysFromMonday)
-  const weekStart = monday.toISOString().split('T')[0]
-
-  const workerIds = activeWorkers!.map((w) => w.id)
-
-  const { data: schedules } = await supabaseRead
+  const today = yangonToday()
+  const day = days[(new Date(today).getUTCDay() + 6) % 7]
+  const { data: schedules, error } = await supabaseRead
     .from('worker_schedules')
-    .select('worker_id, available_days')
-    .eq('week_start', weekStart)
-    .in('worker_id', workerIds)
-
-  // Workers with a schedule that does NOT include today = unavailable
-  const scheduledUnavailable = (schedules ?? []).filter(
-    (s) => !(s.available_days ?? []).includes(todayDay)
-  ).length
-
-  return { available: Math.max(0, total - scheduledUnavailable), total }
+    .select('id, worker_id, available_days, available_shifts')
+    .eq('week_start', monday(today))
+    .contains('available_days', [day])
+    .in('worker_id', (activeWorkers ?? []).map(w => w?.id))
+  if (error) throw new Error('အချိန်ဇယား ဖတ်မရပါ')
+  const available = Object.values(toGrid(schedules ?? [])).filter(slots => slots.length).length
+  return { available, total }
 }
 
 export async function createWorkerAction(payload: {
@@ -370,6 +358,7 @@ export async function createWorkerAction(payload: {
   const { error } = await supabaseAdmin.from('workers').insert(payload)
   if (error) throw new Error(`Failed to create worker: ${error.message}`)
   revalidatePath('/admin/workers')
+  revalidatePath('/admin/worker-schedule')
 }
 
 export async function updateWorkerAction(
@@ -395,6 +384,7 @@ export async function updateWorkerAction(
     .eq('id', id)
   if (error) throw new Error(`Failed to update worker: ${error.message}`)
   revalidatePath('/admin/workers')
+  revalidatePath('/admin/worker-schedule')
 }
 
 export async function deleteWorkerAction(id: string) {
@@ -405,6 +395,7 @@ export async function deleteWorkerAction(id: string) {
     .eq('id', id)
   if (error) throw new Error(`Failed to delete worker: ${error.message}`)
   revalidatePath('/admin/workers')
+  revalidatePath('/admin/worker-schedule')
 }
 
 type ComplaintLevel = 1 | 2 | 3
@@ -1841,6 +1832,7 @@ export async function toggleWorkerStatusAction(
     .eq('id', workerId)
   if (error) throw new Error(`Failed to update worker status: ${error.message}`)
   revalidatePath('/admin/workers')
+  revalidatePath('/admin/worker-schedule')
   revalidatePath('/admin')
 }
 
