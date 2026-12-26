@@ -19,10 +19,3 @@ values
   ('CB', 'CB Bank', '0050600900026328', true),
   ('AYA', 'AYA Bank', '40037925406', true)
 on conflict (method) do nothing;
-
-alter table public.payment_settings enable row level security;
-revoke all on public.payment_settings from public, anon, authenticated;
-grant select, insert, update, delete on public.payment_settings to authenticated;
-create policy dev_admin on public.payment_settings for all to authenticated
-using (((select auth.jwt())->'app_metadata'->>'myanants_role')='dev_admin')
-with check (((select auth.jwt())->'app_metadata'->>'myanants_role')='dev_admin');
