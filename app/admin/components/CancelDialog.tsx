@@ -2,7 +2,7 @@
 
 import { useState, useTransition } from 'react'
 import type { BookingRow } from '../page'
-import { cancelBookingAction } from '../actions'
+import { cancelBookingAction, type CancellationReason } from '../actions'
 import { formatMMK } from '@/lib/admin-formatters'
 
 interface Props {
@@ -24,12 +24,14 @@ export default function CancelDialog({ booking: b, onDone }: Props) {
   const displayFee = computeDisplayFee(b)
   const isSameDay = b.service_date === new Date().toISOString().split('T')[0]
   const [confirmed, setConfirmed] = useState(false)
+  const [reason, setReason] = useState<CancellationReason>('customer_cancelled')
   const [isPending, startTransition] = useTransition()
   const [error, setError] = useState<string | null>(null)
 
   function handleCancel() {
     const fd = new FormData()
     fd.set('bookingId', b.id)
+    fd.set('cancelReason', reason)
 
     startTransition(async () => {
       try {
@@ -87,6 +89,20 @@ export default function CancelDialog({ booking: b, onDone }: Props) {
       </div>
 
       {/* Confirmation checkbox */}
+      <div className="space-y-2">
+        <p className="text-xs font-medium text-red-800">ပယ်ဖျက်ရသည့် အကြောင်းပြချက်</p>
+        {([
+          ['customer_cancelled', 'Customer cancelled'],
+          ['no_worker_available', 'No worker available'],
+          ['other', 'Other'],
+        ] as const).map(([value, label]) => (
+          <label key={value} className="flex items-center gap-2 text-sm text-red-800">
+            <input type="radio" name="cancel-reason" checked={reason === value} onChange={() => setReason(value)} />
+            {label}
+          </label>
+        ))}
+      </div>
+
       <label className="flex items-start gap-2.5 cursor-pointer">
         <input
           type="checkbox"

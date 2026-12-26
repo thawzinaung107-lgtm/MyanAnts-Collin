@@ -4,14 +4,16 @@ import { useState, useEffect, useTransition } from 'react'
 import type { BookingRow } from '../page'
 import type { AvailableWorker } from '@/lib/booking-engine'
 import { assignWorkerAction } from '../actions'
+import { assignWorkerDetailAction } from '../actions'
 import { tierLabel } from '@/lib/admin-formatters'
 
 interface Props {
   booking: BookingRow
   onDone: () => void
+  directAssign?: boolean
 }
 
-export default function AssignWorkerPanel({ booking: b, onDone }: Props) {
+export default function AssignWorkerPanel({ booking: b, onDone, directAssign = false }: Props) {
   const [workers, setWorkers] = useState<AvailableWorker[]>([])
   const [loading, setLoading] = useState(true)
   const [selectedId, setSelectedId] = useState('')
@@ -26,12 +28,15 @@ export default function AssignWorkerPanel({ booking: b, onDone }: Props) {
 
     setLoading(true)
     fetch(
-      `/api/admin/available-workers?date=${b.service_date}&shift=${b.shift}&tier=${tier}&branch=${b.branch}`
+      `/api/admin/available-workers?date=${b.service_date}&shift=${b.shift}&tier=${tier}&branch=${b.branch}&include_conflicts=1`
     )
       .then((r) => r.json())
       .then((data) => {
         setWorkers(data.workers ?? [])
-        if (data.workers?.length) setSelectedId(data.workers[0].id)
+        if (data.workers?.length) {
+          const first = data.workers.find((worker: AvailableWorker) => !worker.hasConflict) ?? data.workers[0]
+          setSelectedId(first.id)
+        }
       })
       .catch(() => setError('ဝန်ထမ်း စာရင်း ရယူ၍ မရပါ'))
       .finally(() => setLoading(false))
@@ -48,7 +53,8 @@ export default function AssignWorkerPanel({ booking: b, onDone }: Props) {
 
     startTransition(async () => {
       try {
-        await assignWorkerAction(fd)
+        if (directAssign) await assignWorkerDetailAction(b.id, selectedId)
+        else await assignWorkerAction(fd)
         onDone()
       } catch (e) {
         setError(e instanceof Error ? e.message : 'Assignment failed')
@@ -57,6 +63,7 @@ export default function AssignWorkerPanel({ booking: b, onDone }: Props) {
   }
 
   const selected = workers.find((w) => w.id === selectedId)
+  const paymentConfirmed = Boolean((b as BookingRow & { payment_confirmed?: boolean }).payment_confirmed)
 
   return (
     <div className="bg-sky-50 border border-sky-200 rounded-xl p-4 space-y-4">
@@ -104,6 +111,7 @@ export default function AssignWorkerPanel({ booking: b, onDone }: Props) {
                   {w.name}
                   {w.township ? ` (${w.township})` : ''}
                   {w.tier === 'vip' ? ' ⭐' : ''}
+                  {w.hasConflict ? ` · ⚠ ${w.conflictBookingNumber ?? 'conflict'}` : ''}
                 </option>
               ))}
             </select>
@@ -122,6 +130,11 @@ export default function AssignWorkerPanel({ booking: b, onDone }: Props) {
                   {selected.tier === 'vip' ? '⭐ Gold' : tierLabel(selected.tier)}
                   {selected.township ? ` · ${selected.township}` : ''}
                 </p>
+                {selected.hasConflict && (
+                  <p className="mt-1 text-xs font-medium text-amber-700">
+                    ⚠ ဒီအချိန်မှာ {selected.conflictBookingNumber ?? 'အခြား booking'} ရှိပြီးသားပါ
+                  </p>
+                )}
                 <span className={`inline-block mt-1 text-xs font-medium px-1.5 py-0.5 rounded border ${
                   selected.employment_type === 'full_time'
                     ? 'bg-blue-50 text-blue-700 border-blue-200'
@@ -166,7 +179,7 @@ export default function AssignWorkerPanel({ booking: b, onDone }: Props) {
 
           <button
             onClick={handleSubmit}
-            disabled={!selectedId || isPending}
+            disabled={!selectedId || isPending || !paymentConfirmed}
             className="w-full py-2.5 bg-sky-600 hover:bg-sky-700 disabled:opacity-50
               text-white text-sm font-semibold rounded-lg transition-colors
               flex items-center justify-center gap-2"
@@ -180,6 +193,11 @@ export default function AssignWorkerPanel({ booking: b, onDone }: Props) {
               '✓ Offer ပေးမည် (Viber offer stage)'
             )}
           </button>
+          {!paymentConfirmed && (
+            <p className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+              ငွေပေးချေမှု အတည်ပြုပြီးမှသာ Worker တာဝန်ပေးနိုင်ပါသည်။
+            </p>
+          )}
         </>
       )}
     </div>

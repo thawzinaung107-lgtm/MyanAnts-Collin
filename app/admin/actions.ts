@@ -14,6 +14,7 @@ import { days, monday, toGrid } from '@/app/admin/worker-schedule/schedule'
 import {
   calcCancellationFee,
   createBooking,
+  getAvailableWorkers,
   getOrCreateCustomer,
   type PendingPayload,
 } from '@/lib/booking-engine'
@@ -80,11 +81,14 @@ export async function assignWorkerAction(formData: FormData) {
   // Fetch booking + service to build Stage 1 note
   const { data: booking, error: bErr } = await supabaseAdmin
     .from('bookings')
-    .select('id, service_date, shift, branch, service:services(name, duration_hours, tier)')
+    .select('id, service_date, shift, branch, payment_status, payment_confirmed_at, service:services(name, duration_hours, tier)')
     .eq('id', bookingId)
     .single()
 
   if (bErr || !booking) throw new Error('Booking not found')
+  if (booking?.payment_status !== 'confirmed' && booking?.payment_status !== 'paid' && !booking?.payment_confirmed_at) {
+    throw new Error('ငွေပေးချေမှု အတည်ပြုပြီးမှသာ Worker တာဝန်ပေးနိုင်ပါသည်')
+  }
 
   const now = new Date().toISOString()
 
@@ -129,8 +133,9 @@ export async function assignWorkerAction(formData: FormData) {
  */
 export async function cancelBookingAction(formData: FormData) {
   const bookingId = formData.get('bookingId')?.toString()
+  const reason = formData.get('cancelReason')?.toString() as CancellationReason | undefined
   if (!bookingId) throw new Error('Missing bookingId')
-  const result = await cancelBookingDetailAction(bookingId)
+  const result = await cancelBookingDetailAction(bookingId, undefined, reason ?? 'other')
   if (!result.ok) throw new Error(result.message)
 }
 
@@ -718,6 +723,34 @@ async function notifyTelegramPayment(bookingId: string, bookingNumber: string): 
   await sendTelegramMessage(chatId, `Booking #${bookingNumber}\nငွေလက်ခံရရှိပါပြီရှင်။ ကျေးဇူးတင်ပါတယ်ရှင်။`, undefined, signal)
 }
 
+async function notifyTelegramWorkerAssignment(
+  bookingId: string,
+  bookingNumber: string,
+  workerName: string,
+  serviceDate: string,
+  shift: string | null | undefined,
+): Promise<void> {
+  const signal = AbortSignal.timeout(3000)
+  const { data, error } = await supabaseAdmin
+    .from('service_requests')
+    .select('reply_channel_user_id')
+    .eq('booking_id', bookingId)
+    .eq('source_channel', 'telegram')
+    .eq('reply_channel', 'telegram')
+    .abortSignal(signal)
+    .maybeSingle()
+  if (error) throw new Error('Telegram assignment recipient lookup failed')
+  const chatId = data?.reply_channel_user_id?.trim()
+  if (!chatId) return
+  const time = shift === 'morning' ? '9:00 AM – 12:00 PM' : '2:00 PM – 5:00 PM'
+  await sendTelegramMessage(
+    chatId,
+    `Booking #${bookingNumber}\nWorker: ${workerName}\n${serviceDate}\n${time} မှာ ရောက်ပါမယ်ရှင်။`,
+    undefined,
+    signal,
+  )
+}
+
 export async function confirmPaymentAction(
   bookingId: string,
   payload: { payment_channel: string; payment_ref?: string }
@@ -824,9 +857,13 @@ export async function assignWorkerDetailAction(bookingId: string, workerId: stri
     .select(
       `
       id,
+      booking_number,
       service_date,
       shift,
-      service:services ( duration_hours )
+      branch,
+      payment_status,
+      payment_confirmed_at,
+      service:services ( duration_hours, tier )
     `
     )
     .eq('id', bookingId)
@@ -834,6 +871,24 @@ export async function assignWorkerDetailAction(bookingId: string, workerId: stri
 
   if (bookErr) throw new Error(`Failed to load booking: ${bookErr.message}`)
   if (!bookingRow) throw new Error('Booking not found')
+  if (bookingRow?.payment_status !== 'confirmed' && bookingRow?.payment_status !== 'paid' && !bookingRow?.payment_confirmed_at) {
+    throw new Error('ငွေပေးချေမှု အတည်ပြုပြီးမှသာ Worker တာဝန်ပေးနိုင်ပါသည်')
+  }
+  if (!bookingRow?.service_date || !bookingRow?.shift || !bookingRow?.branch) {
+    throw new Error('Booking ရက်စွဲ / အဆိုင်း / branch မပြည့်စုံပါ')
+  }
+  const serviceRow = Array.isArray(bookingRow?.service) ? bookingRow.service[0] : bookingRow.service
+  const candidates = await getAvailableWorkers(
+    bookingRow.service_date,
+    bookingRow.shift as 'morning' | 'noon' | 'full_day',
+    String(serviceRow?.tier ?? 'standard') as 'standard' | 'vip',
+    bookingRow.branch as 'yangon' | 'mandalay',
+    undefined,
+    true,
+  )
+  if (!candidates.some((worker) => worker?.id === workerId)) {
+    throw new Error('ရွေးထားသော Worker သည် ဒီရက် / အဆိုင်းအတွက် schedule မရှိပါ')
+  }
 
   const newDuration = durationFromBookingServiceJoin(
     bookingRow.service as ServiceDurationRow
@@ -966,6 +1021,18 @@ export async function assignWorkerDetailAction(bookingId: string, workerId: stri
     'worker_assigned',
     `MyanAnts - Worker Assigned 👩‍🔧\nBooking #${bookingId}\nWorker: ${assignedWorkerName?.name}\nPhone: ${assignedWorkerName?.phone}\n${bookingRow?.service_date} ${bookingRow?.shift === 'morning' ? '9:00 AM' : '2:00 PM'} မှာ ရောက်ပါမယ်`
   ).catch(err => console.error('[sendCustomerMessage] worker assigned failed:', err))
+
+  try {
+    await notifyTelegramWorkerAssignment(
+      bookingId,
+      String(bookingRow?.booking_number ?? bookingId),
+      assignedWorkerName?.name ?? 'Worker',
+      String(bookingRow?.service_date ?? ''),
+      bookingRow?.shift,
+    )
+  } catch (err) {
+    console.error('[Telegram] Worker assignment notification failed', { bookingId, err })
+  }
 
   await updateWorkerWorkStatusFromActiveBookings(workerId)
 
@@ -1632,9 +1699,12 @@ export type CancelResult =
       message: string
     }
 
+export type CancellationReason = 'customer_cancelled' | 'no_worker_available' | 'other'
+
 export async function cancelBookingDetailAction(
   bookingId: string,
-  cancelType?: 'advance' | 'urgent'
+  cancelType?: 'advance' | 'urgent',
+  reason: CancellationReason = 'other'
 ): Promise<CancelResult> {
   const now = new Date().toISOString()
 
@@ -1708,13 +1778,14 @@ export async function cancelBookingDetailAction(
       to_state: 'cancelled',
       actor_type: 'ops',
       source: 'dashboard',
-      reason_code: booking?.package_id ? (cancelType ?? 'auto_detected') : 'one_time_cancel',
+      reason_code: reason,
       metadata: {
         cancellation_fee: fee,
         service_date: booking?.service_date,
         is_same_day: booking?.service_date === new Date().toISOString().split('T')[0],
         is_package: !!booking?.package_id,
         cancel_type: cancelType ?? null,
+        cancellation_reason: reason,
       },
     }).catch(err => console.error('[logRequestEvent] cancel failed:', err))
 

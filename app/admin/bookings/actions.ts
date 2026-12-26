@@ -1,6 +1,7 @@
 'use server'
 
 import { supabaseAdmin } from '@/lib/supabase'
+import { dateFilterRange, isNeedsActionBooking, type BookingDateFilter } from './date-filters'
 
 export interface BookingRow {
   id: string
@@ -13,12 +14,15 @@ export interface BookingRow {
   shift: string | null
   branch: string | null
   payment_status: string | null
+  payment_confirmed_at: string | null
   total_price: number | null
   created_at: string
   customer_name: string | null
   customer_phone: string | null
   location: string
   worker_name: string | null
+  has_worker: boolean
+  needs_action: boolean
 }
 
 type BookingJoinRow = {
@@ -29,6 +33,7 @@ type BookingJoinRow = {
   shift: string | null
   branch: string | null
   payment_status: string | null
+  payment_confirmed_at: string | null
   total_price: number | null
   created_at: string | null
   customer_id: string | null
@@ -67,17 +72,27 @@ function getWorkerName(assignments: BookingJoinRow['assignments']): string | nul
 export async function getBookingsList(options: {
   search?: string
   status?: string
+  dateFilter?: BookingDateFilter
+  needsAction?: boolean
   unpaid?: boolean
   page?: number
   pageSize?: number
-} = {}): Promise<{ rows: BookingRow[]; total: number }> {
-  const { search, status = 'all', unpaid = false, page = 1, pageSize = 20 } = options
+} = {}): Promise<{ rows: BookingRow[]; total: number; needsActionCount: number }> {
+  const {
+    search,
+    status = 'all',
+    dateFilter = 'all',
+    needsAction = false,
+    unpaid = false,
+    page = 1,
+    pageSize = 20,
+  } = options
 
   let query = supabaseAdmin
     .from('bookings')
     .select(
       `
-      id, booking_number, status, service_date, shift, branch, payment_status,
+      id, booking_number, status, service_date, shift, branch, payment_status, payment_confirmed_at,
       total_price, created_at, customer_id,
       requests:service_requests(address:collected_fields_json->>address,township:collected_fields_json->>township,bus_stop:collected_fields_json->>bus_stop),
       service:services(name, tier, duration_hours),
@@ -90,6 +105,9 @@ export async function getBookingsList(options: {
     .order('service_date', { ascending: false, nullsFirst: false })
     .order('created_at', { ascending: false })
     .limit(500)
+
+  const dateRange = dateFilterRange(dateFilter)
+  if (dateRange) query = query.gte('service_date', dateRange.start).lte('service_date', dateRange.end)
 
   if (status !== 'all') {
     if (status === 'pending') {
@@ -105,7 +123,7 @@ export async function getBookingsList(options: {
 
   const { data: bookings, error } = await query
   if (error) throw new Error(error.message)
-  if (!bookings) return { rows: [], total: 0 }
+  if (!bookings) return { rows: [], total: 0, needsActionCount: 0 }
 
   const customerIds = Array.from(
     new Set((bookings as BookingJoinRow[]).map((b) => b?.customer_id).filter(Boolean))
@@ -137,13 +155,23 @@ export async function getBookingsList(options: {
       shift: b?.shift ?? null,
       branch: b?.branch ?? null,
       payment_status: b?.payment_status ?? null,
+      payment_confirmed_at: b?.payment_confirmed_at ?? null,
       total_price: b?.total_price ?? null,
       created_at: String(b?.created_at ?? ''),
       customer_name: customer?.name ?? null,
       customer_phone: customer?.phone ?? null,
       worker_name: getWorkerName(b?.assignments ?? []),
+      has_worker: (b?.assignments ?? []).some((assignment) =>
+        ['offered', 'accepted', 'completed'].includes(assignment?.assignment_status ?? '')
+      ),
+      needs_action: false,
     }
   })
+
+  rows = rows.map((row) => ({
+    ...row,
+    needs_action: isNeedsActionBooking(row),
+  }))
 
   if (search?.trim()) {
     const q = search.trim().toLowerCase()
@@ -153,6 +181,7 @@ export async function getBookingsList(options: {
         r.customer_name ?? '',
         r.customer_phone ?? '',
         r.worker_name ?? '',
+        r.location,
       ]
         .join(' ')
         .toLowerCase()
@@ -160,10 +189,18 @@ export async function getBookingsList(options: {
     )
   }
 
+  const needsActionCount = rows.filter((row) => row.needs_action).length
+  if (needsAction) rows = rows.filter((row) => row.needs_action)
+  rows.sort((a, b) => {
+    if (a.needs_action !== b.needs_action) return a.needs_action ? -1 : 1
+    return (b.service_date ?? '').localeCompare(a.service_date ?? '') ||
+      b.created_at.localeCompare(a.created_at)
+  })
+
   const total = rows.length
   const startIdx = (Math.max(1, page) - 1) * pageSize
   const pagedRows = rows.slice(startIdx, startIdx + pageSize)
-  return { rows: pagedRows, total }
+  return { rows: pagedRows, total, needsActionCount }
 }
 
 /** Exclusive upper bound for calendar-month filters (same YYYY-MM-01 style as month start). */

@@ -3,11 +3,17 @@
 import { Fragment, useEffect, useMemo, useState } from 'react'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
-import { Copy, Eye, MoreVertical } from 'lucide-react'
+import { CheckCircle2, Copy, Eye, MoreVertical, Play, X, Loader2 } from 'lucide-react'
 import { formatDate, formatMMK, tierLabel } from '@/lib/admin-formatters'
 import type { BookingRow } from './actions'
 import { getBookingSMSText } from './sms-actions'
 import AssignWorkerModal from '@/app/admin/components/AssignWorkerModal'
+import {
+  cancelBookingDetailAction,
+  completeJobDetailAction,
+  startJobAction,
+} from '@/app/admin/actions'
+import { addDays, type BookingDateFilter } from './date-filters'
 
 const PAGE_SIZE = 20
 
@@ -80,6 +86,9 @@ export function BookingsClient({
   initialStatus,
   initialPage,
   initialUnpaid,
+  initialDateFilter,
+  initialNeedsAction,
+  needsActionCount,
 }: {
   initialRows: BookingRow[]
   total: number
@@ -89,6 +98,9 @@ export function BookingsClient({
   initialStatus: string
   initialPage: number
   initialUnpaid: boolean
+  initialDateFilter: BookingDateFilter
+  initialNeedsAction: boolean
+  needsActionCount: number
 }) {
   const router = useRouter()
   const [search, setSearch] = useState(initialSearch)
@@ -103,14 +115,16 @@ export function BookingsClient({
     service_date: string
     shift: string
     branch: string
+    payment_confirmed: boolean
   } | null>(null)
+  const [cancelRow, setCancelRow] = useState<BookingRow | null>(null)
+  const [cancelReason, setCancelReason] = useState<'customer_cancelled' | 'no_worker_available' | 'other'>('customer_cancelled')
+  const [actionLoading, setActionLoading] = useState<string | null>(null)
+  const [dateFilter, setDateFilter] = useState<BookingDateFilter>(initialDateFilter)
+  const [needsAction, setNeedsAction] = useState(initialNeedsAction)
 
-  const today = useMemo(() => new Date().toISOString().split('T')[0], [])
-  const yesterday = useMemo(() => {
-    const dt = new Date()
-    dt.setDate(dt.getDate() - 1)
-    return dt.toISOString().split('T')[0]
-  }, [])
+  const today = useMemo(() => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Yangon' }).format(new Date()), [])
+  const yesterday = useMemo(() => addDays(today, -1), [today])
 
   const grouped = useMemo(
     () =>
@@ -124,17 +138,28 @@ export function BookingsClient({
     [initialRows]
   )
 
-  function pushUrl(next: { search?: string; status?: string; unpaid?: boolean; page?: number }) {
+  function pushUrl(next: {
+    search?: string
+    status?: string
+    unpaid?: boolean
+    page?: number
+    dateFilter?: BookingDateFilter
+    needsAction?: boolean
+  }) {
     const params = new URLSearchParams()
     const searchValue = next.search ?? search
     const statusValue = next.status ?? status
     const pageValue = next.page ?? page
     const unpaidValue = next.unpaid ?? unpaid
+    const dateValue = next.dateFilter ?? dateFilter
+    const needsActionValue = next.needsAction ?? needsAction
 
     if (searchValue.trim()) params.set('search', searchValue.trim())
     if (statusValue && statusValue !== 'all') params.set('status', statusValue)
     if (pageValue > 1) params.set('page', String(pageValue))
     if (unpaidValue) params.set('unpaid', '1')
+    if (dateValue !== 'all') params.set('date', dateValue)
+    if (needsActionValue) params.set('needs_action', '1')
     router.push(`/admin/bookings${params.toString() ? `?${params.toString()}` : ''}`)
   }
 
@@ -147,6 +172,47 @@ export function BookingsClient({
     const next = !unpaid
     setUnpaid(next)
     pushUrl({ unpaid: next, page: 1 })
+  }
+
+  function onDateFilterClick(next: BookingDateFilter) {
+    setDateFilter(next)
+    setNeedsAction(false)
+    pushUrl({ dateFilter: next, needsAction: false, page: 1 })
+  }
+
+  function onNeedsActionClick() {
+    const next = !needsAction
+    setNeedsAction(next)
+    setDateFilter('all')
+    pushUrl({ needsAction: next, dateFilter: 'all', page: 1 })
+  }
+
+  async function transition(bookingId: string, action: 'start' | 'complete') {
+    setActionLoading(bookingId + action)
+    try {
+      if (action === 'start') await startJobAction(bookingId)
+      else await completeJobDetailAction(bookingId)
+      router.refresh()
+    } catch (error) {
+      window.alert(error instanceof Error ? error.message : 'Status ပြောင်းမအောင်မြင်ပါ')
+    } finally {
+      setActionLoading(null)
+    }
+  }
+
+  async function cancelSelected() {
+    if (!cancelRow) return
+    setActionLoading(cancelRow.id)
+    try {
+      const result = await cancelBookingDetailAction(cancelRow.id, undefined, cancelReason)
+      if (!result.ok) throw new Error(result.message)
+      setCancelRow(null)
+      router.refresh()
+    } catch (error) {
+      window.alert(error instanceof Error ? error.message : 'Booking ပယ်ဖျက်မအောင်မြင်ပါ')
+    } finally {
+      setActionLoading(null)
+    }
   }
 
   function onSearchSubmit(e: React.FormEvent<HTMLFormElement>) {
@@ -187,6 +253,11 @@ export function BookingsClient({
     { key: 'in_progress', label: 'In Progress', count: statusCounts.in_progress ?? 0 },
     { key: 'completed', label: 'Completed', count: statusCounts.completed ?? 0 },
     { key: 'cancelled', label: 'Cancelled', count: statusCounts.cancelled ?? 0 },
+  ]
+  const datePills = [
+    { key: 'today' as const, label: 'ဒီနေ့' },
+    { key: 'tomorrow' as const, label: 'မနက်ဖြန်' },
+    { key: 'this_week' as const, label: 'ဒီအပတ်' },
   ]
 
   return (
@@ -237,6 +308,32 @@ export function BookingsClient({
         </form>
 
         <div className="flex items-center gap-1.5 flex-wrap">
+          {datePills.map((pill) => (
+            <button
+              key={pill.key}
+              onClick={() => onDateFilterClick(dateFilter === pill.key ? 'all' : pill.key)}
+              className={`px-3 py-1 rounded-full text-xs font-medium transition-colors ${
+                dateFilter === pill.key
+                  ? 'bg-sky-600 text-white'
+                  : 'border border-sky-200 text-sky-700 hover:bg-sky-50'
+              }`}
+              type="button"
+            >
+              {pill.label}
+            </button>
+          ))}
+          <button
+            onClick={onNeedsActionClick}
+            type="button"
+            className={`px-3 py-1 rounded-full text-xs font-semibold transition-colors border ${
+              needsAction
+                ? 'border-orange-300 bg-orange-100 text-orange-800'
+                : 'border-orange-200 text-orange-700 hover:bg-orange-50'
+            }`}
+          >
+            Needs Action ({needsActionCount})
+          </button>
+          <span className="w-px h-5 bg-zinc-200 mx-1" />
           {pills.map((pill) => (
             <button
               key={pill.key}
@@ -274,7 +371,8 @@ export function BookingsClient({
           <p className="text-zinc-400 text-sm mt-1">Filter / Search ပြောင်းကြည့်ပါ</p>
         </div>
       ) : (
-        <div className="overflow-x-auto">
+        <>
+        <div className="hidden md:block overflow-x-auto">
           <table className="w-full text-sm">
             <thead>
               <tr className="bg-zinc-50 border-b border-zinc-100 text-xs text-zinc-500 uppercase tracking-wide">
@@ -373,7 +471,12 @@ export function BookingsClient({
                           </span>
                         </td>
                         <td className="px-4 py-4">
-                          {row.worker_name ? (
+                            {row.needs_action && (
+                              <span className="mb-1 inline-flex rounded-full bg-orange-100 px-2 py-0.5 text-[11px] font-semibold text-orange-800">
+                                Needs Action
+                              </span>
+                            )}
+                            {row.worker_name ? (
                             <span className="text-zinc-900">{row.worker_name}</span>
                           ) : (
                             <button
@@ -386,6 +489,7 @@ export function BookingsClient({
                                   service_date: row?.service_date ?? '',
                                   shift: row?.shift ?? '',
                                   branch: row?.branch ?? '',
+                                  payment_confirmed: row.payment_status === 'confirmed' || row.payment_status === 'paid' || !!row.payment_confirmed_at,
                                 })
                               }}
                               className="text-xs px-2.5 py-1 rounded border border-amber-300 text-amber-700 hover:bg-amber-50"
@@ -444,6 +548,43 @@ export function BookingsClient({
                                 </div>
                               )}
 
+                              {row.status === 'assigned' && (
+                                <button
+                                  onClick={() => void transition(row.id, 'start')}
+                                  disabled={actionLoading === row.id + 'start'}
+                                  className="w-full text-left px-3 py-2 text-sm hover:bg-green-50 flex items-center gap-2 text-green-700 disabled:opacity-50"
+                                  type="button"
+                                >
+                                  {actionLoading === row.id + 'start' ? <Loader2 className="size-3.5 animate-spin" /> : <Play className="size-3.5" />}
+                                  အလုပ်စတင်
+                                </button>
+                              )}
+                              {row.status === 'in_progress' && (
+                                <button
+                                  onClick={() => void transition(row.id, 'complete')}
+                                  disabled={actionLoading === row.id + 'complete'}
+                                  className="w-full text-left px-3 py-2 text-sm hover:bg-emerald-50 flex items-center gap-2 text-emerald-700 disabled:opacity-50"
+                                  type="button"
+                                >
+                                  {actionLoading === row.id + 'complete' ? <Loader2 className="size-3.5 animate-spin" /> : <CheckCircle2 className="size-3.5" />}
+                                  အလုပ်ပြီးစီး
+                                </button>
+                              )}
+                              {row.status !== 'completed' && row.status !== 'cancelled' && (
+                                <button
+                                  onClick={() => {
+                                    setOpenMenuId(null)
+                                    setCancelReason('customer_cancelled')
+                                    setCancelRow(row)
+                                  }}
+                                  className="w-full text-left px-3 py-2 text-sm hover:bg-red-50 flex items-center gap-2 text-red-700"
+                                  type="button"
+                                >
+                                  <X className="size-3.5" />
+                                  Booking ပယ်ဖျက်
+                                </button>
+                              )}
+
                               {row.worker_name ? (
                                 <button
                                   onClick={() => void handleCopySMS(row.id, 'worker')}
@@ -499,6 +640,59 @@ export function BookingsClient({
             </tbody>
           </table>
         </div>
+        <div className="md:hidden divide-y divide-zinc-100">
+          {initialRows.map((row) => {
+            const shift = shiftPill(row.shift, row.duration_hours)
+            const statusMeta = statusPill(row.status)
+            const payMeta = paymentPill(row.payment_status)
+            return (
+              <article key={row.id} className="p-4 space-y-3">
+                <button type="button" className="w-full text-left" onClick={() => router.push(`/admin/bookings/${row.id}`)}>
+                  <div className="flex items-start justify-between gap-2">
+                    <span className="font-mono text-xs font-semibold text-blue-600">{row.booking_number}</span>
+                    <span className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${statusMeta.className}`}>{statusMeta.label}</span>
+                  </div>
+                  <p className="mt-1 font-medium text-zinc-900">{row.customer_name ?? '—'}</p>
+                  <p className="text-xs text-zinc-500">{row.customer_phone ?? '—'}</p>
+                  {row.location && <p className="mt-1 text-xs text-zinc-500 break-words">{row.location}</p>}
+                  <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
+                    <span className={`rounded-full px-2 py-0.5 ${shift.className}`}>{row.service_date ? formatDate(row.service_date) : '—'} · {shift.label}</span>
+                    <span className={`rounded-full px-2 py-0.5 ${payMeta.className}`}>{payMeta.label}</span>
+                    {row.needs_action && <span className="rounded-full bg-orange-100 px-2 py-0.5 font-semibold text-orange-800">Needs Action</span>}
+                  </div>
+                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  {row.worker_name ? (
+                    <span className="text-sm text-zinc-700">👷 {row.worker_name}</span>
+                  ) : (
+                    <button type="button" className="rounded-lg border border-amber-300 px-3 py-1.5 text-xs font-medium text-amber-700 disabled:opacity-50"
+                      disabled={!row.payment_confirmed_at && row.payment_status !== 'confirmed' && row.payment_status !== 'paid'}
+                      onClick={() => setAssignModalRow({
+                        id: row.id,
+                        service_tier: row.service_tier ?? '',
+                        service_date: row.service_date ?? '',
+                        shift: row.shift ?? '',
+                        branch: row.branch ?? '',
+                        payment_confirmed: !!row.payment_confirmed_at || row.payment_status === 'confirmed' || row.payment_status === 'paid',
+                      })}>
+                      Assign worker
+                    </button>
+                  )}
+                  {row.status === 'assigned' && (
+                    <button type="button" className="rounded-lg border border-green-300 px-3 py-1.5 text-xs text-green-700" onClick={() => void transition(row.id, 'start')}>အလုပ်စတင်</button>
+                  )}
+                  {row.status === 'in_progress' && (
+                    <button type="button" className="rounded-lg border border-emerald-300 px-3 py-1.5 text-xs text-emerald-700" onClick={() => void transition(row.id, 'complete')}>အလုပ်ပြီးစီး</button>
+                  )}
+                  {row.status !== 'completed' && row.status !== 'cancelled' && (
+                    <button type="button" className="ml-auto rounded-lg border border-red-300 px-3 py-1.5 text-xs text-red-700" onClick={() => setCancelRow(row)}>ပယ်ဖျက်</button>
+                  )}
+                </div>
+              </article>
+            )
+          })}
+        </div>
+        </>
       )}
 
       <div className="px-5 py-3 border-t border-zinc-100 flex items-center justify-between">
@@ -539,12 +733,41 @@ export function BookingsClient({
           serviceDate={assignModalRow.service_date}
           shift={assignModalRow.shift}
           branch={assignModalRow.branch}
+          paymentConfirmed={assignModalRow.payment_confirmed}
           onClose={() => setAssignModalRow(null)}
           onDone={() => {
             setAssignModalRow(null)
             router.refresh()
           }}
         />
+      )}
+      {cancelRow && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
+          <div className="w-full max-w-sm rounded-xl bg-white p-5 shadow-xl space-y-4" role="dialog" aria-modal="true">
+            <div>
+              <h2 className="font-semibold text-zinc-900">Booking ပယ်ဖျက်မည်</h2>
+              <p className="mt-1 text-xs text-zinc-500">{cancelRow.booking_number} · အကြောင်းပြချက် ရွေးပါ</p>
+            </div>
+            <div className="space-y-2">
+              {([
+                ['customer_cancelled', 'Customer cancelled'],
+                ['no_worker_available', 'No worker available'],
+                ['other', 'Other'],
+              ] as const).map(([value, label]) => (
+                <label key={value} className="flex items-center gap-2 rounded-lg border border-zinc-200 px-3 py-2 text-sm">
+                  <input type="radio" name="booking-cancel-reason" checked={cancelReason === value} onChange={() => setCancelReason(value)} />
+                  {label}
+                </label>
+              ))}
+            </div>
+            <div className="flex justify-end gap-2">
+              <button type="button" className="rounded-lg border px-3 py-2 text-sm" onClick={() => setCancelRow(null)}>မလုပ်တော့ပါ</button>
+              <button type="button" className="rounded-lg bg-red-600 px-3 py-2 text-sm font-medium text-white disabled:opacity-50" disabled={actionLoading === cancelRow.id} onClick={() => void cancelSelected()}>
+                {actionLoading === cancelRow.id ? 'ဖျက်နေသည်…' : 'ပယ်ဖျက်မည်'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   )

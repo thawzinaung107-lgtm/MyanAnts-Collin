@@ -494,6 +494,8 @@ export interface AvailableWorker {
   phone: string
   employment_type: string
   gender: 'female' | 'male'
+  hasConflict?: boolean
+  conflictBookingNumber?: string | null
 }
 
 /**
@@ -512,7 +514,8 @@ export async function getAvailableWorkers(
   shift: 'morning' | 'noon' | 'full_day',
   tier: WorkerTier,
   branch: Branch,
-  gender?: 'female' | 'male'
+  gender?: 'female' | 'male',
+  includeConflicts = false,
 ): Promise<AvailableWorker[]> {
   const shiftForQuery: 'morning' | 'noon' = shift === 'full_day' ? 'morning' : shift
   const d = new Date(date + 'T00:00:00')
@@ -558,11 +561,22 @@ export async function getAvailableWorkers(
   // Step 3: exclude workers already offered/accepted on this date+shift
   const { data: busyAssignments } = await supabaseAdmin
     .from('booking_assignments')
-    .select('worker_id, booking:bookings!inner(service_date, shift, status)')
+    .select('worker_id, booking:bookings!inner(booking_number, service_date, shift, status)')
     .in('worker_id', eligibleIds)
     .in('assignment_status', ['offered', 'accepted'])
 
   type BSnap = { service_date: string; shift: string; status: string }
+  const busyBookings = new Map<string, string | null>()
+  for (const assignment of busyAssignments ?? []) {
+    const raw = assignment?.booking
+    const b: BSnap & { booking_number?: string | null } | null = Array.isArray(raw)
+      ? (raw[0] as BSnap & { booking_number?: string | null }) ?? null
+      : (raw as unknown as BSnap & { booking_number?: string | null }) ?? null
+    if (b && b.service_date === date && b.shift === shiftForQuery &&
+      !['cancelled', 'completed'].includes(b.status)) {
+      busyBookings.set(assignment.worker_id, b.booking_number ?? null)
+    }
+  }
   const busyIds = new Set(
     (busyAssignments ?? [])
       .filter((a) => {
@@ -576,6 +590,13 @@ export async function getAvailableWorkers(
       .map((a) => a.worker_id)
   )
 
+  if (includeConflicts) {
+    return eligibleWorkers.map((worker) => ({
+      ...worker,
+      hasConflict: busyIds.has(worker.id),
+      conflictBookingNumber: busyBookings.get(worker.id) ?? null,
+    }))
+  }
   return eligibleWorkers.filter((w) => !busyIds.has(w.id))
 }
 

@@ -10,6 +10,7 @@ interface AssignWorkerModalProps {
   serviceDate: string
   shift: string
   branch: string
+  paymentConfirmed?: boolean
   onClose: () => void
   onDone: () => void
 }
@@ -20,6 +21,7 @@ export default function AssignWorkerModal({
   serviceDate,
   shift,
   branch,
+  paymentConfirmed = false,
   onClose,
   onDone,
 }: AssignWorkerModalProps) {
@@ -41,6 +43,7 @@ export default function AssignWorkerModal({
     branch,
     team_size: 1,
     customer: { township: '—' },
+    payment_confirmed: paymentConfirmed,
   }
 
   return (
@@ -72,6 +75,7 @@ export default function AssignWorkerModal({
               above covers every access; cast bridges the structural gap. */}
           <AssignWorkerPanel
             booking={syntheticBooking as any}
+            directAssign
             onDone={onDone}
           />
         </div>

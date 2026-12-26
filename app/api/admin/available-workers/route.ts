@@ -16,6 +16,7 @@ export async function GET(req: NextRequest) {
   const tier = searchParams.get('tier') as WorkerTier | null
   const branch = searchParams.get('branch') as Branch | null
   const gender = searchParams.get('gender') as 'female' | 'male' | null
+  const includeConflicts = searchParams.get('include_conflicts') === '1'
 
   if (!date || !shift || !tier || !branch) {
     return NextResponse.json(
@@ -25,7 +26,7 @@ export async function GET(req: NextRequest) {
   }
 
   try {
-    const workers = await getAvailableWorkers(date, shift, tier, branch, gender ?? undefined)
+    const workers = await getAvailableWorkers(date, shift, tier, branch, gender ?? undefined, includeConflicts)
     return NextResponse.json({ workers })
   } catch (err) {
     console.error('[available-workers]', err)
