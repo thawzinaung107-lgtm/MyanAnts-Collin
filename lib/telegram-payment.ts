@@ -3,6 +3,7 @@ import sharp from 'sharp'
 import { supabaseAdmin } from '@/lib/supabase'
 import { downloadTelegramImage, type TelegramInlineKeyboardMarkup } from '@/lib/telegram'
 import { PAYMENT_CHOICES, PAYMENT_DETAILS, type PaymentChoice } from '@/lib/payment-info'
+import { formatPaymentDetail, getEnabledPaymentChoices, getPaymentSettingMap } from '@/lib/payment-settings'
 import { SLIP_BUCKET } from '@/lib/payment-slips'
 import { serviceKeyboard } from '@/lib/telegram-fallback'
 
@@ -29,9 +30,13 @@ type Pending = {
   telegram_payment_method: PaymentChoice | null; payment_slip_path: string | null
 }
 
-export function paymentKeyboard(id: string): TelegramInlineKeyboardMarkup {
-  const buttons = PAYMENT_CHOICES.map(text => ({ text, callback_data: `TG_PAY|${text}|${id}` }))
+export function paymentKeyboard(id: string, choices: PaymentChoice[] = PAYMENT_CHOICES): TelegramInlineKeyboardMarkup {
+  const buttons = choices.map(text => ({ text, callback_data: `TG_PAY|${text}|${id}` }))
   return { inline_keyboard: [buttons.slice(0, 3), buttons.slice(3)] }
+}
+
+export async function paymentKeyboardFromDb(id: string): Promise<TelegramInlineKeyboardMarkup> {
+  return paymentKeyboard(id, await getEnabledPaymentChoices())
 }
 
 // A media update may have started a fresh conversation. Resolve ownership from the
@@ -59,7 +64,8 @@ function updatePending(row: Pending, values: { telegram_payment_method?: Payment
 export async function choosePayment(chatId: string, payload: string): Promise<PaymentReply> {
   if (payload.startsWith('TG_PAY|slip|')) return selectSlipBooking(chatId, payload)
   const [, choice, id, ...extra] = payload.split('|')
-  const method = PAYMENT_CHOICES.find(value => value === choice)
+  const choices = await getEnabledPaymentChoices()
+  const method = choices.find(value => value === choice)
   if (!/^\d+$/.test(chatId) || !method || !id || !/^[\w-]+$/.test(id) || extra.length) return { text: STALE }
   try {
     const [row] = await pendingPayments(chatId, id)
@@ -68,14 +74,17 @@ export async function choosePayment(chatId: string, payload: string): Promise<Pa
     const { data, error } = await updatePending(row, { telegram_payment_method: method }).select('id').maybeSingle()
     if (error) throw new Error('Payment selection failed')
     if (!data?.id) return { text: STALE }
-    const details = method === 'Cash' ? CASH : PAYMENT_DETAILS[method] + '\n' + IMAGE_PROMPT
+    const settingMap = await getPaymentSettingMap()
+    const details = method === 'Cash'
+      ? CASH
+      : (settingMap[method]?.method === method ? formatPaymentDetail(settingMap[method]) : PAYMENT_DETAILS[method]) + '\n' + IMAGE_PROMPT
     return {
       text: `Booking #${row?.booking_number} · ${row?.total_price.toLocaleString('en-US')} ကျပ်\n${details}`,
       relatedBookingId: id,
     }
   } catch {
     console.error('[Telegram] Payment selection failed')
-    return { text: 'ငွေပေးချေနည်း မသိမ်းနိုင်သေးပါဘူးရှင်။ ခဏနေရင် ထပ်ရွေးပေးပါနော်။', markup: paymentKeyboard(id) }
+    return { text: 'ငွေပေးချေနည်း မသိမ်းနိုင်သေးပါဘူးရှင်။ ခဏနေရင် ထပ်ရွေးပေးပါနော်။', markup: await paymentKeyboardFromDb(id) }
   }
 }
 
@@ -191,7 +200,7 @@ export async function receiveSlip(chatId: string, message: SlipMessage): Promise
     if (row?.payment_slip_path) return { text: RECEIVED, relatedBookingId }
     if (!row?.telegram_payment_method) return {
       text: `Booking #${row?.booking_number} အတွက် ငွေပေးချေနည်း အရင်ရွေးပေးပါရှင်။`,
-      markup: paymentKeyboard(row?.id), relatedBookingId,
+      markup: await paymentKeyboardFromDb(row?.id), relatedBookingId,
     }
     if (row?.telegram_payment_method === 'Cash') return { text: CASH, relatedBookingId }
     const doc = message.document

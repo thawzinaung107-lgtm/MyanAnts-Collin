@@ -1,4 +1,4 @@
-import { choosePayment, paymentKeyboard, receiveSlip, type SlipMessage } from '@/lib/telegram-payment'
+import { choosePayment, paymentKeyboardFromDb, receiveSlip, type SlipMessage } from '@/lib/telegram-payment'
 import { timingSafeEqual } from 'node:crypto'
 import { extractBookingIntentFromHistory, chat, MESSENGER_SYSTEM_PROMPT, type BookingIntent, type ChatMessage } from '@/lib/claude'
 import { answerCallbackQuery, sendChatAction, sendMessage, type TelegramInlineKeyboardMarkup } from '@/lib/telegram'
@@ -777,7 +777,7 @@ async function handleTelegramCallback(
   if (needsPayment) lines.push('ငွေပေးချေနည်း ရွေးပေးပါရှင်။')
   return {
     text: lines.join('\n'),
-    markup: needsPayment ? paymentKeyboard(booking.id) : undefined,
+    markup: needsPayment ? await paymentKeyboardFromDb(booking.id) : undefined,
     relatedBookingId: booking.id,
     requestFinalized: true,
   }

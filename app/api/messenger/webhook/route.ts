@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import type { MessengerWebhookBody, MessengerEvent, QuickReply } from '@/lib/messenger'
 import { PAYMENT_INFO_LINES } from '@/lib/payment-info'
+import { getPaymentInfoLines } from '@/lib/payment-settings'
 import { verifyMessengerSignature } from '@/lib/messenger-signature'
 import {
   sendText,
@@ -229,7 +230,7 @@ function getNextSaturdayIso(): string {
   return d.toISOString().split('T')[0]
 }
 
-function buildConfirmCardText(input: {
+async function buildConfirmCardText(input: {
   name: string
   service: string
   teamSize: number
@@ -242,7 +243,7 @@ function buildConfirmCardText(input: {
   total: number
   packageLabel?: string
   showPaymentInfo: boolean
-}): string {
+}): Promise<string> {
   const lines = [
     'Booking အတည်ပြုရန်',
     '',
@@ -258,7 +259,11 @@ function buildConfirmCardText(input: {
   if (input.packageLabel) lines.push(`📦 ${input.packageLabel}`)
   lines.push(`စုစုပေါင်း: ${input.total.toLocaleString('en-US')} ks`, '───────────')
   if (input.showPaymentInfo) {
-    lines.push(...PAYMENT_INFO_LINES)
+    try {
+      lines.push(...await getPaymentInfoLines())
+    } catch {
+      lines.push(...PAYMENT_INFO_LINES)
+    }
   }
   return lines.join('\n')
 }
@@ -1205,7 +1210,7 @@ async function handleBookingIntent(
     }).eq('id', serviceRequest.id)
   }
 
-  const cardText = buildConfirmCardText({
+  const cardText = await buildConfirmCardText({
     name: customerName, service: service.name, teamSize, date: dateLabel,
     shift: shiftLabel, township, busStop: String(effectiveBusStop ?? ''),
     address: String(effectiveAddress ?? ''), servicePrice: priceBreakdown.basePrice,

@@ -17,6 +17,7 @@ import {
   ClipboardList,
   ClipboardCheck,
   DollarSign,
+  Settings,
   MessageSquare,
   LogOut,
   PanelLeftClose,
@@ -41,6 +42,7 @@ const opsNavItems = [
   { href: '/admin/ops-tasks', label: 'Ops Tasks', icon: ClipboardCheck },
   { href: '/admin/payroll', label: 'Payroll', icon: Wallet },
   { href: '/admin/pricing', label: 'Pricing', icon: DollarSign },
+  { href: '/admin/settings', label: 'Settings', icon: Settings },
 ]
 
 interface AdminSidebarProps {
