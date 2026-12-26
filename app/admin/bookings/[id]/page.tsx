@@ -189,15 +189,15 @@ export default function BookingDetailPage() {
 
   const loadData = useCallback(async () => {
     try {
-      const [b, ws, adds] = await Promise.all([
+      const [b, ws, adds, fbResult] = await Promise.all([
         getBookingByIdAction(id),
         getActiveWorkersAction(),
         getBookingAddonsAction(id),
+        getFeedbackForBookingAction(id),
       ])
       setBooking(b)
       setWorkers(ws)
       setBookingAddons(b ? adds : [])
-      const fbResult = await getFeedbackForBookingAction(id)
       if (fbResult.success) setFeedback(fbResult.data)
       if (b?.customer_id) {
         const addrs = await getCustomerAddresses(b.customer_id)
@@ -312,8 +312,12 @@ export default function BookingDetailPage() {
 
   if (loading) {
     return (
-      <div className="flex items-center justify-center min-h-[60vh]">
-        <Loader2 size={24} className="animate-spin text-zinc-300" />
+      <div className="max-w-5xl mx-auto px-6 py-8 space-y-6 animate-pulse">
+        <div className="space-y-3"><div className="h-4 w-24 rounded bg-zinc-100" /><div className="h-7 w-48 rounded bg-zinc-200" /></div>
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+          <div className="lg:col-span-2 space-y-4">{Array.from({ length: 4 }).map((_, index) => <div key={index} className="h-48 rounded-xl border border-zinc-200 bg-white" />)}</div>
+          <div className="h-72 rounded-xl border border-zinc-200 bg-white" />
+        </div>
       </div>
     )
   }

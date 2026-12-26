@@ -13,16 +13,23 @@ export async function withSlipPreviews<T extends StoredSlip>(rows: T[]) {
     return [path]
   })
   const urls = new Map<string, string>()
-  for (let index = 0; index < paths.length; index += 100) {
+  const batches = Array.from({ length: Math.ceil(paths.length / 100) }, (_, index) =>
+    paths.slice(index * 100, index * 100 + 100)
+  )
+  const signedBatches = await Promise.all(batches.map(async (batch) => {
     try {
       const { data, error } = await supabaseAdmin.storage.from(SLIP_BUCKET)
-        .createSignedUrls(paths.slice(index, index + 100), 600)
+        .createSignedUrls(batch, 600)
       if (error) throw error
-      for (const item of data ?? []) {
-        if (!item?.error && item?.path && item?.signedUrl) urls.set(item.path, item.signedUrl)
-      }
+      return data ?? []
     } catch {
       console.error('[Admin] Payment slip previews unavailable')
+      return []
+    }
+  }))
+  for (const batch of signedBatches) {
+    for (const item of batch) {
+      if (!item?.error && item?.path && item?.signedUrl) urls.set(item.path, item.signedUrl)
     }
   }
   return rows.map(({ payment_slip_path: path, ...row }) => {

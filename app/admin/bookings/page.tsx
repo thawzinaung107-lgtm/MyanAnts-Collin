@@ -1,4 +1,4 @@
-import { getBookingsList, getBookingsStats, getStatusCounts } from './actions'
+import { getBookingsList, getBookingsOverview } from './actions'
 import { BookingsClient } from './BookingsClient'
 import type { BookingDateFilter } from './date-filters'
 
@@ -23,7 +23,7 @@ export default async function BookingsPage({
       : 'all'
   const needsAction = sp.needs_action === '1'
 
-  const [listResult, stats, statusCounts] = await Promise.all([
+  const [listResult, overview] = await Promise.all([
     getBookingsList({
       search: sp.search,
       status: sp.status,
@@ -32,8 +32,7 @@ export default async function BookingsPage({
       page,
       unpaid,
     }),
-    getBookingsStats(),
-    getStatusCounts(),
+    getBookingsOverview(),
   ])
 
   return (
@@ -41,8 +40,8 @@ export default async function BookingsPage({
       <BookingsClient
         initialRows={listResult.rows}
         total={listResult.total}
-        stats={stats}
-        statusCounts={statusCounts}
+        stats={overview.stats}
+        statusCounts={overview.statusCounts}
         needsActionCount={listResult.needsActionCount}
         initialSearch={sp.search ?? ''}
         initialStatus={sp.status ?? 'all'}

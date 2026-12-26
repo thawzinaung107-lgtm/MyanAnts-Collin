@@ -313,7 +313,7 @@ export async function getWorkers() {
   return withRetry(async () => {
     const { data, error } = await supabaseRead
       .from('workers')
-      .select('*')
+      .select('id, name, phone, viber_id, gender, branch, employment_type, tier, township, work_status, employment_status, payment_method, payment_account')
       .order('name', { ascending: true })
     if (error) throw new Error(`Failed to fetch workers: ${error.message}`)
     return data ?? []
@@ -324,25 +324,28 @@ export async function getWorkerAvailabilityToday(): Promise<{
   available: number
   total: number
 }> {
-  const { data: activeWorkers, error: wErr } = await supabaseRead
-    .from('workers')
-    .select('id')
-    .eq('employment_status', 'active')
-
-  if (wErr) throw new Error('Worker စာရင်း ဖတ်မရပါ')
-  const total = activeWorkers?.length ?? 0
-  if (total === 0) return { available: 0, total: 0 }
-
   const today = yangonToday()
   const day = days[(new Date(today).getUTCDay() + 6) % 7]
-  const { data: schedules, error } = await supabaseRead
-    .from('worker_schedules')
-    .select('id, worker_id, available_days, available_shifts')
-    .eq('week_start', monday(today))
-    .contains('available_days', [day])
-    .in('worker_id', (activeWorkers ?? []).map(w => w?.id))
-  if (error) throw new Error('အချိန်ဇယား ဖတ်မရပါ')
-  const available = Object.values(toGrid(schedules ?? [])).filter(slots => slots.length).length
+  const [workersResult, schedulesResult] = await Promise.all([
+    supabaseRead
+      .from('workers')
+      .select('id')
+      .eq('employment_status', 'active'),
+    supabaseRead
+      .from('worker_schedules')
+      .select('id, worker_id, available_days, available_shifts')
+      .eq('week_start', monday(today))
+      .contains('available_days', [day]),
+  ])
+
+  if (workersResult.error) throw new Error('Worker စာရင်း ဖတ်မရပါ')
+  if (schedulesResult.error) throw new Error('အချိန်ဇယား ဖတ်မရပါ')
+  const activeWorkerIds = new Set((workersResult.data ?? []).map((worker) => worker?.id).filter(Boolean))
+  const total = activeWorkerIds.size
+  const schedules = (schedulesResult.data ?? []).filter((row) =>
+    activeWorkerIds.has(row?.worker_id) && row?.available_days?.includes(day)
+  )
+  const available = Object.values(toGrid(schedules)).filter(slots => slots.length).length
   return { available, total }
 }
 
@@ -593,7 +596,13 @@ export async function getBookingByIdAction(id: string): Promise<BookingDetailRow
     const { data, error } = await supabaseRead
       .from('bookings')
       .select(`
-        *,
+        id, booking_number, customer_id, service_id, branch, service_date, shift, team_size, status,
+        base_price, addons_total, urgent_fee, holiday_fee, discount, total_price, cancellation_fee,
+        payment_method, payment_channel, payment_ref, payment_status, payment_confirmed_at,
+        worker_sms_sent, worker_sms_sent_at, worker_sms_sent_by,
+        customer_sms_sent, customer_sms_sent_at, customer_sms_sent_by,
+        feedback_link_token, feedback_received_at, feedback_link_sent_at, package_id, special_notes,
+        cancelled_at, cancelled_by, created_at, updated_at, payment_slip_path, telegram_payment_method,
         customer:customers(id, name, phone, township, address),
         requests:service_requests(address:collected_fields_json->>address,township:collected_fields_json->>township,bus_stop:collected_fields_json->>bus_stop),
         service:services(id, name, duration_hours, tier),
@@ -610,7 +619,7 @@ export async function getBookingByIdAction(id: string): Promise<BookingDetailRow
       console.error('[getBookingByIdAction]', error.message)
       throw new Error(`getBookingByIdAction read failed: ${error.message}`)
     }
-    const [booking] = await withSlipPreviews([data as BookingDetailRow & { payment_slip_path?: string | null }])
+    const [booking] = await withSlipPreviews([data as unknown as BookingDetailRow & { payment_slip_path?: string | null }])
     // Show the location booked then, even if the customer has since moved.
     const snapshot = data?.requests?.find((r: { address?: string }) => r?.address)
     if (snapshot && booking?.customer) {

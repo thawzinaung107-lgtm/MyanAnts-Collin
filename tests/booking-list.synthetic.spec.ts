@@ -1,5 +1,9 @@
 import { expect, test } from '@playwright/test'
+import { mock } from 'node:test'
+import { getBookingsOverview } from '@/app/admin/bookings/actions'
 import { dateFilterRange, isNeedsActionBooking, yangonDate, weekStart } from '@/app/admin/bookings/date-filters'
+
+test.afterEach(() => mock.restoreAll())
 
 test('booking quick filters use Asia/Yangon calendar dates', () => {
   const now = new Date('2026-12-26T17:30:00.000Z')
@@ -22,4 +26,25 @@ test('needs action is paid and unassigned only', () => {
   expect(isNeedsActionBooking({ ...base, payment_status: 'pending_verification' })).toBe(false)
   expect(isNeedsActionBooking({ ...base, status: 'cancelled' })).toBe(false)
   expect(isNeedsActionBooking({ ...base, payment_status: null, payment_confirmed_at: '2026-12-26T00:00:00Z' })).toBe(true)
+})
+
+test('bookings overview derives stats and status counts from one read', async () => {
+  const requests: string[] = []
+  mock.method(globalThis, 'fetch', async (input: Request | URL | string) => {
+    const url = input instanceof Request ? input.url : String(input)
+    requests.push(url)
+    return Response.json([
+      { status: 'completed', payment_status: 'paid', total_price: 50000, service_date: '2000-12-26' },
+      { status: 'pending_assignment', payment_status: 'confirmed', total_price: 75000, service_date: '2000-12-27' },
+      { status: 'cancelled', payment_status: 'pending', total_price: 30000, service_date: '2026-11-01' },
+    ])
+  })
+
+  const overview = await getBookingsOverview()
+
+  expect(requests).toHaveLength(1)
+  expect(overview.stats.total).toBe(3)
+  expect(overview.stats.revenueMonth).toBe(0)
+  expect(overview.statusCounts.all).toBe(3)
+  expect(overview.statusCounts.pending).toBe(1)
 })

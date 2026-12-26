@@ -211,55 +211,46 @@ function firstDayOfNextCalendarMonth(from: Date): string {
   return `${next.getFullYear()}-${String(next.getMonth() + 1).padStart(2, '0')}-01`
 }
 
-export async function getBookingsStats() {
+type BookingOverviewRow = {
+  status: string | null
+  payment_status: string | null
+  total_price: number | null
+  service_date: string | null
+}
+
+export async function getBookingsOverview() {
   const now = new Date()
   const monthStartStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-01`
   const monthEndExclusiveStr = firstDayOfNextCalendarMonth(now)
 
-  const [{ data: all }, { data: revenueRows }] = await Promise.all([
-    supabaseAdmin
-      .from('bookings')
-      .select('status, payment_status, total_price, service_date'),
-    supabaseAdmin
-      .from('bookings')
-      .select('total_price')
-      .eq('status', 'completed')
-      .gte('service_date', monthStartStr)
-      .lt('service_date', monthEndExclusiveStr),
-  ])
-
-  if (!all) {
-    return { total: 0, thisMonth: 0, revenueMonth: 0, unpaidCount: 0 }
-  }
-
-  const total = all.length
-  const thisMonthBookings = all.filter((b) => b?.service_date && b.service_date >= monthStartStr)
-  const thisMonth = thisMonthBookings.length
-
-  const revenueMonth = (revenueRows ?? []).reduce((sum, r) => sum + Number(r?.total_price ?? 0), 0)
-
-  const unpaidCount = all.filter(
-    (b) =>
-      b?.status !== 'cancelled' &&
-      b?.payment_status !== 'paid' &&
-      b?.payment_status !== 'refunded'
-  ).length
-
-  return { total, thisMonth, revenueMonth, unpaidCount }
-}
-
-export async function getStatusCounts() {
-  const { data } = await supabaseAdmin
+  const { data: all, error } = await supabaseAdmin
     .from('bookings')
-    .select('status')
+    .select('status, payment_status, total_price, service_date')
 
-  if (!data) return { all: 0 }
+  if (error) throw new Error(error.message)
+  const rows = (all ?? []) as BookingOverviewRow[]
 
-  const counts: Record<string, number> = { all: data.length }
-  for (const row of data) {
+  const counts: Record<string, number> = { all: rows.length }
+  for (const row of rows) {
     const key = row?.status ?? 'unknown'
     counts[key] = (counts[key] ?? 0) + 1
   }
   counts.pending = (counts.pending ?? 0) + (counts.pending_assignment ?? 0)
-  return counts
+
+  const revenueMonth = rows
+    .filter((row) => row?.status === 'completed' && row?.service_date !== null && row.service_date >= monthStartStr && row.service_date < monthEndExclusiveStr)
+    .reduce((sum, row) => sum + Number(row?.total_price ?? 0), 0)
+  const unpaidCount = rows.filter(
+    (row) => row?.status !== 'cancelled' && row?.payment_status !== 'paid' && row?.payment_status !== 'refunded'
+  ).length
+
+  return {
+    stats: {
+      total: rows.length,
+      thisMonth: rows.filter((row) => row?.service_date && row.service_date >= monthStartStr).length,
+      revenueMonth,
+      unpaidCount,
+    },
+    statusCounts: counts,
+  }
 }

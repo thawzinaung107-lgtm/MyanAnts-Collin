@@ -957,8 +957,10 @@ export default function WorkersPage() {
 
         {/* ── D + G) Table or States ── */}
         {loading ? (
-          <div className="flex items-center justify-center py-20">
-            <Loader2 size={22} className="animate-spin text-zinc-300" />
+          <div className="bg-white border border-zinc-200 rounded-xl overflow-hidden animate-pulse">
+            {Array.from({ length: 6 }).map((_, index) => (
+              <div key={index} className="h-16 border-b border-zinc-100 bg-zinc-50/40" />
+            ))}
           </div>
         ) : filtered.length === 0 ? (
           workers.length === 0 ? (
