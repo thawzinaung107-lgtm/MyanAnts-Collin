@@ -1,5 +1,6 @@
 'use server'
 
+import { requireAdmin } from '@/lib/supabase-auth'
 import { supabaseAdmin } from '@/lib/supabase'
 import { formatDateLong, shiftToLabel, tierLabel } from '@/lib/admin-formatters'
 import { OPS_PHONES } from '@/lib/ops-config'
@@ -47,7 +48,9 @@ type BookingSmsRow = {
 export async function getBookingSMSText(
   bookingId: string,
   type: 'customer' | 'worker' | 'survey'
-): Promise<{ success: boolean; text?: string; error?: string }> {
+): Promise<{
+  success: boolean; text?: string; error?: string }> {
+  await requireAdmin()
   try {
     const { data: booking } = await supabaseAdmin
       .from('bookings')

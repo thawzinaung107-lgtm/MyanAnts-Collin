@@ -1,5 +1,6 @@
 'use server'
 
+import { requireAdmin } from '@/lib/supabase-auth'
 import { supabaseAdmin } from '@/lib/supabase'
 import { dateFilterRange, isNeedsActionBooking, type BookingDateFilter } from './date-filters'
 
@@ -77,7 +78,9 @@ export async function getBookingsList(options: {
   unpaid?: boolean
   page?: number
   pageSize?: number
-} = {}): Promise<{ rows: BookingRow[]; total: number; needsActionCount: number }> {
+} = {}): Promise<{
+  rows: BookingRow[]; total: number; needsActionCount: number }> {
+  await requireAdmin()
   const {
     search,
     status = 'all',
@@ -219,6 +222,7 @@ type BookingOverviewRow = {
 }
 
 export async function getBookingsOverview() {
+  await requireAdmin()
   const now = new Date()
   const monthStartStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-01`
   const monthEndExclusiveStr = firstDayOfNextCalendarMonth(now)

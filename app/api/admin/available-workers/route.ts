@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { getAvailableWorkers } from '@/lib/booking-engine'
 import type { WorkerTier, Branch } from '@/types/database'
+import { getAuthenticatedAdmin } from '@/lib/supabase-auth'
 
 export const dynamic = 'force-dynamic'
 
@@ -10,6 +11,10 @@ export const dynamic = 'force-dynamic'
  * Returns: AvailableWorker[] — workers eligible to be assigned to this booking
  */
 export async function GET(req: NextRequest) {
+  if (!(await getAuthenticatedAdmin())) {
+    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+  }
+
   const { searchParams } = req.nextUrl
   const date = searchParams.get('date')
   const shift = searchParams.get('shift') as 'morning' | 'noon' | null

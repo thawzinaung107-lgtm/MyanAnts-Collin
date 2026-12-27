@@ -3,7 +3,7 @@
 import { withSlipPreviews, type SlipPreview } from '@/lib/payment-slips'
 import { revalidatePath } from 'next/cache'
 import { supabaseAdmin, supabaseRead } from '@/lib/supabase'
-import { createServerClient } from '@/lib/supabase-auth'
+import { requireAdmin } from '@/lib/supabase-auth'
 import { generateFeedbackToken } from '@/lib/feedback-token'
 import { logRequestEvent } from '@/lib/logRequestEvent'
 import { sendCustomerMessage } from '@/lib/send-customer-message'
@@ -37,6 +37,7 @@ const VALID_STATUSES: BookingStatus[] = [
  * For structured flows use the dedicated actions below.
  */
 export async function updateBookingStatus(formData: FormData) {
+  await requireAdmin()
   const bookingId = formData.get('bookingId')?.toString()
   const status = formData.get('status')?.toString() as BookingStatus | undefined
 
@@ -72,6 +73,7 @@ export async function updateBookingStatus(formData: FormData) {
  * Also writes a booking_note with Stage 1 info for the Phase-4 Viber queue.
  */
 export async function assignWorkerAction(formData: FormData) {
+  await requireAdmin()
   const bookingId = formData.get('bookingId')?.toString()
   const workerId = formData.get('workerId')?.toString()
   const isLead = formData.get('isLead') === 'true'
@@ -132,6 +134,7 @@ export async function assignWorkerAction(formData: FormData) {
  * Preserves throw-on-error contract for legacy callers (CancelDialog).
  */
 export async function cancelBookingAction(formData: FormData) {
+  await requireAdmin()
   const bookingId = formData.get('bookingId')?.toString()
   const reason = formData.get('cancelReason')?.toString() as CancellationReason | undefined
   if (!bookingId) throw new Error('Missing bookingId')
@@ -147,6 +150,7 @@ export async function cancelBookingAction(formData: FormData) {
  * All complete flows should go through rating modal.
  */
 export async function markCompleteAction(formData: FormData) {
+  await requireAdmin()
   const bookingId = formData.get('bookingId')?.toString()
   if (!bookingId) throw new Error('Missing bookingId')
   await completeJobDetailAction(bookingId)
@@ -159,6 +163,7 @@ export async function markCompleteAction(formData: FormData) {
  * Reuses createBooking() from booking-engine — no logic duplication.
  */
 export async function createAdminBookingAction(formData: FormData) {
+  await requireAdmin()
   const phone = formData.get('phone')?.toString()?.trim()
   const serviceId = formData.get('serviceId')?.toString()
   const date = formData.get('date')?.toString()
@@ -283,6 +288,7 @@ export async function createCustomerAction(data: {
   township?: string
   address?: string
 }): Promise<Customer> {
+  await requireAdmin()
   const name = data.name?.trim()
   const phone = data.phone?.trim()
   const branch = data.branch?.trim()
@@ -310,6 +316,7 @@ export async function createCustomerAction(data: {
 // ── Worker Actions ─────────────────────────────────────────────────────────
 
 export async function getWorkers() {
+  await requireAdmin()
   return withRetry(async () => {
     const { data, error } = await supabaseRead
       .from('workers')
@@ -324,6 +331,7 @@ export async function getWorkerAvailabilityToday(): Promise<{
   available: number
   total: number
 }> {
+  await requireAdmin()
   const today = yangonToday()
   const day = days[(new Date(today).getUTCDay() + 6) % 7]
   const [workersResult, schedulesResult] = await Promise.all([
@@ -363,6 +371,7 @@ export async function createWorkerAction(payload: {
   payment_method: 'KBZPay' | 'WavePay' | 'CB Pay' | 'Bank'
   payment_account: string | null
 }) {
+  await requireAdmin()
   const { error } = await supabaseAdmin.from('workers').insert(payload)
   if (error) throw new Error(`Failed to create worker: ${error.message}`)
   revalidatePath('/admin/workers')
@@ -386,6 +395,7 @@ export async function updateWorkerAction(
     payment_account: string | null
   }>
 ) {
+  await requireAdmin()
   const { error } = await supabaseAdmin
     .from('workers')
     .update(payload)
@@ -396,6 +406,7 @@ export async function updateWorkerAction(
 }
 
 export async function deleteWorkerAction(id: string) {
+  await requireAdmin()
   // Soft delete: set employment_status = 'inactive'
   const { error } = await supabaseAdmin
     .from('workers')
@@ -414,6 +425,7 @@ export async function submitComplaintAction(payload: {
   level: ComplaintLevel
   description: string
 }) {
+  await requireAdmin()
   const workerId = payload?.worker_id
   const level = Number(payload?.level ?? 0) as ComplaintLevel
   const description = payload?.description?.trim()
@@ -475,6 +487,7 @@ export async function resolveComplaintAction(payload: {
   action_taken: string
   reactivate_worker?: boolean
 }) {
+  await requireAdmin()
   const complaintId = payload?.complaint_id
   const actionTaken = payload?.action_taken?.trim()
   if (!complaintId) throw new Error('complaint_id required')
@@ -592,6 +605,7 @@ export type ActiveWorker = {
 // ── Booking Detail Actions ────────────────────────────────────────────────────
 
 export async function getBookingByIdAction(id: string): Promise<BookingDetailRow | null> {
+  await requireAdmin()
   return withRetry(async () => {
     const { data, error } = await supabaseRead
       .from('bookings')
@@ -640,6 +654,7 @@ export type BookingAddonRow = {
 }
 
 export async function getBookingAddonsAction(bookingId: string): Promise<BookingAddonRow[]> {
+  await requireAdmin()
   if (!bookingId) return []
   const { data, error } = await supabaseRead
     .from('booking_addons')
@@ -662,12 +677,10 @@ export async function getBookingAddonsAction(bookingId: string): Promise<Booking
 
 export async function markWorkerSmsSentAction(
   bookingId: string
-): Promise<{ success: boolean; error?: string }> {
+): Promise<{
+  success: boolean; error?: string }> {
+  const user = await requireAdmin()
   if (!bookingId) return { success: false, error: 'Booking ID မရှိပါ' }
-  const authClient = await createServerClient()
-  const {
-    data: { user },
-  } = await authClient.auth.getUser()
 
   const now = new Date().toISOString()
   const { error } = await supabaseAdmin
@@ -688,12 +701,10 @@ export async function markWorkerSmsSentAction(
 
 export async function markCustomerSmsSentAction(
   bookingId: string
-): Promise<{ success: boolean; error?: string }> {
+): Promise<{
+  success: boolean; error?: string }> {
+  const user = await requireAdmin()
   if (!bookingId) return { success: false, error: 'Booking ID မရှိပါ' }
-  const authClient = await createServerClient()
-  const {
-    data: { user },
-  } = await authClient.auth.getUser()
 
   const now = new Date().toISOString()
   const { error } = await supabaseAdmin
@@ -764,6 +775,7 @@ export async function confirmPaymentAction(
   bookingId: string,
   payload: { payment_channel: string; payment_ref?: string }
 ): Promise<void> {
+  await requireAdmin()
   if (!payload.payment_channel) throw new Error('ငွေပေးချေနည်း ရွေးပါ')
   const now = new Date().toISOString()
   const { data: confirmed, error } = await supabaseAdmin
@@ -805,6 +817,7 @@ export async function confirmPaymentAction(
 }
 
 export async function getActiveWorkersAction(): Promise<ActiveWorker[]> {
+  await requireAdmin()
   return withRetry(async () => {
     const { data, error } = await supabaseRead
       .from('workers')
@@ -861,6 +874,7 @@ function durationFromBookingServiceJoin(service: ServiceDurationRow): number {
 }
 
 export async function assignWorkerDetailAction(bookingId: string, workerId: string) {
+  await requireAdmin()
   const { data: bookingRow, error: bookErr } = await supabaseAdmin
     .from('bookings')
     .select(
@@ -1051,6 +1065,7 @@ export async function assignWorkerDetailAction(bookingId: string, workerId: stri
 }
 
 export async function acceptWorkerAssignmentAction(bookingId: string, assignmentId: string) {
+  await requireAdmin()
   const now = new Date().toISOString()
 
   const { error: aErr } = await supabaseAdmin
@@ -1081,6 +1096,7 @@ export async function acceptWorkerAssignmentAction(bookingId: string, assignment
 }
 
 export async function rejectWorkerAssignmentAction(bookingId: string, assignmentId: string) {
+  await requireAdmin()
   const now = new Date().toISOString()
 
   const { error: aErr } = await supabaseAdmin
@@ -1111,6 +1127,7 @@ export async function rejectWorkerAssignmentAction(bookingId: string, assignment
 }
 
 export async function startJobAction(bookingId: string) {
+  await requireAdmin()
   const now = new Date().toISOString()
 
   const { error } = await supabaseAdmin
@@ -1166,7 +1183,9 @@ async function getAssignedWorkerForBooking(bookingId: string): Promise<{
   return { workerId: assigned.worker_id, scheduledHours, scheduledAt }
 }
 
-export async function markWorkerArrivedAction(bookingId: string): Promise<{ isLate: boolean }> {
+export async function markWorkerArrivedAction(bookingId: string): Promise<{
+  isLate: boolean }> {
+  await requireAdmin()
   const nowIso = new Date().toISOString()
   const ctx = await getAssignedWorkerForBooking(bookingId)
   const scheduledTs = new Date(ctx.scheduledAt).getTime()
@@ -1228,6 +1247,7 @@ export async function markWorkerNoShowAction(bookingId: string): Promise<{
   terminated: boolean
   noShowCount: number
 }> {
+  await requireAdmin()
   const nowIso = new Date().toISOString()
   const ctx = await getAssignedWorkerForBooking(bookingId)
 
@@ -1316,6 +1336,7 @@ export async function markWorkerNoShowAction(bookingId: string): Promise<{
 }
 
 export async function completeJobDetailAction(bookingId: string) {
+  await requireAdmin()
   // P0.3 SMS Hard Gate — check before any DB work
   const { data: smsCheck, error: smsCheckErr } = await supabaseAdmin
     .from('bookings')
@@ -1497,6 +1518,7 @@ export async function getCompletionContextAction(bookingId: string): Promise<{
   workerId: string | null
   scheduledHours: number
 }> {
+  await requireAdmin()
   const { data: booking, error } = await supabaseAdmin
     .from('bookings')
     .select(`
@@ -1535,6 +1557,7 @@ export async function completeJobWithRatingAction(
   lowRatingAlert: boolean
   streakBonusApplied: boolean
 }> {
+  await requireAdmin()
   const rating = Number(payload?.rating ?? 0)
   const actualHours = Number(payload?.actual_hours ?? 0)
   const overtimeHours = Number(payload?.overtime_hours ?? 0)
@@ -1670,6 +1693,7 @@ export async function completeJobWithRatingAction(
 // ── Form Data Actions (used by modal NewBookingForm) ─────────────────────────
 
 export async function getServicesAction(): Promise<Service[]> {
+  await requireAdmin()
   const { data } = await supabaseRead
     .from('services')
     .select('id, name, duration_hours, tier, base_price, weekend_price, is_active')
@@ -1680,6 +1704,7 @@ export async function getServicesAction(): Promise<Service[]> {
 }
 
 export async function getAddonsAction(): Promise<Addon[]> {
+  await requireAdmin()
   const { data } = await supabaseRead
     .from('addons')
     .select('id, name, price')
@@ -1715,6 +1740,7 @@ export async function cancelBookingDetailAction(
   cancelType?: 'advance' | 'urgent',
   reason: CancellationReason = 'other'
 ): Promise<CancelResult> {
+  await requireAdmin()
   const now = new Date().toISOString()
 
   try {
@@ -1842,6 +1868,7 @@ export async function cancelBookingDetailAction(
  * DB constraint: status only allows 'active' | 'expired' | 'fully_used'.
  */
 export async function checkExpiredPackages() {
+  await requireAdmin()
   const today = new Date().toISOString().split('T')[0]
   const { error } = await supabaseAdmin
     .from('customer_packages')
@@ -1854,6 +1881,7 @@ export async function checkExpiredPackages() {
 // ── Customer Address Actions ──────────────────────────────────────────────────
 
 export async function getCustomerAddresses(customerId: string) {
+  await requireAdmin()
   const { data } = await supabaseRead
     .from('customer_addresses')
     .select('*')
@@ -1872,6 +1900,7 @@ export async function createCustomerAddress(data: {
   contact_name?: string | null
   contact_phone?: string | null
 }) {
+  await requireAdmin()
   // If setting as default, unset all other defaults for this customer first
   if (data.is_default) {
     await supabaseAdmin
@@ -1889,6 +1918,7 @@ export async function createCustomerAddress(data: {
 }
 
 export async function deleteCustomerAddress(id: string) {
+  await requireAdmin()
   const { error } = await supabaseAdmin
     .from('customer_addresses')
     .delete()
@@ -1906,6 +1936,7 @@ export async function toggleWorkerStatusAction(
   workerId: string,
   newStatus: 'active' | 'inactive',
 ) {
+  await requireAdmin()
   const { error } = await supabaseAdmin
     .from('workers')
     .update({ employment_status: newStatus })
@@ -1926,6 +1957,7 @@ export async function addCustomerAction(data: {
   notes: string | null
   address?: string | null
 }) {
+  await requireAdmin()
   // Phone duplicate check
   const { data: existing } = await supabaseAdmin
     .from('customers')
@@ -1951,6 +1983,7 @@ export async function updateCustomerAction(
     address?: string | null
   },
 ) {
+  await requireAdmin()
   // Phone duplicate check (exclude self)
   const { data: existing } = await supabaseAdmin
     .from('customers')
@@ -1970,6 +2003,7 @@ export async function updateCustomerAction(
 }
 
 export async function archiveCustomerAction(id: string) {
+  await requireAdmin()
   // Pre-check: no active packages
   const { data: activePkgs } = await supabaseAdmin
     .from('customer_packages')
@@ -2013,6 +2047,7 @@ export async function archiveCustomerAction(id: string) {
 // ── Package Edit Actions ──────────────────────────────────────────────────────
 
 export async function updatePackageNotesAction(id: string, notes: string | null) {
+  await requireAdmin()
   const { error } = await supabaseAdmin
     .from('customer_packages')
     .update({ notes })
@@ -2023,6 +2058,7 @@ export async function updatePackageNotesAction(id: string, notes: string | null)
 }
 
 export async function extendPackageExpiryAction(id: string, newExpiry: string) {
+  await requireAdmin()
   if (!newExpiry) throw new Error('Expiry date is required')
   const { error } = await supabaseAdmin
     .from('customer_packages')
@@ -2034,6 +2070,7 @@ export async function extendPackageExpiryAction(id: string, newExpiry: string) {
 }
 
 export async function addPackageSessionsAction(id: string, additionalSessions: number) {
+  await requireAdmin()
   if (!Number.isInteger(additionalSessions) || additionalSessions < 1) {
     throw new Error('Sessions must be a positive integer')
   }
@@ -2058,6 +2095,7 @@ export async function addPackageSessionsAction(id: string, additionalSessions: n
 }
 
 export async function pausePackageAction(packageId: string) {
+  await requireAdmin()
   const { data: pkg, error: fetchErr } = await supabaseAdmin
     .from('customer_packages')
     .select('id, status')
@@ -2080,6 +2118,7 @@ export async function pausePackageAction(packageId: string) {
 }
 
 export async function cancelPackageAction(packageId: string, reason: string, notes?: string) {
+  await requireAdmin()
   const { data: pkg, error: fetchErr } = await supabaseAdmin
     .from('customer_packages')
     .select('id, status')
@@ -2125,6 +2164,7 @@ export async function cancelPackageAction(packageId: string, reason: string, not
 }
 
 export async function reactivatePackageAction(packageId: string) {
+  await requireAdmin()
   const { data: pkg, error: fetchErr } = await supabaseAdmin
     .from('customer_packages')
     .select('id, status, expiry_date, remaining_sessions')
@@ -2157,6 +2197,7 @@ export async function reactivatePackageAction(packageId: string) {
 // ── Customer + packages lookup by ID (for pre-filling forms) ─────────────────
 
 export async function getCustomerWithPackagesAction(customerId: string) {
+  await requireAdmin()
   const [customerResult, packagesResult, addressesResult] = await Promise.all([
     supabaseRead
       .from('customers')
@@ -2215,6 +2256,7 @@ export type PricingAuditLogRow = {
 }
 
 export async function getPricingServicesAction(): Promise<AdminPricingServiceRow[]> {
+  await requireAdmin()
   const { data, error } = await supabaseRead
     .from('services')
     .select('id, name, duration_hours, tier, base_price, weekend_price, is_active')
@@ -2233,6 +2275,7 @@ export async function getPricingServicesAction(): Promise<AdminPricingServiceRow
 }
 
 export async function getPricingAddonsAction(): Promise<AdminPricingAddonRow[]> {
+  await requireAdmin()
   const { data, error } = await supabaseRead
     .from('addons')
     .select('id, name, price')
@@ -2247,6 +2290,7 @@ export async function getPricingAddonsAction(): Promise<AdminPricingAddonRow[]> 
 }
 
 export async function getPricingAuditLogAction(): Promise<PricingAuditLogRow[]> {
+  await requireAdmin()
   const { data, error } = await supabaseRead
     .from('pricing_audit_log')
     .select('entity_type, entity_name, old_price, new_price, reason, changed_at')
@@ -2267,17 +2311,17 @@ export async function getPricingAuditLogAction(): Promise<PricingAuditLogRow[]> 
 export type AdminPricingSettingRow = { key: string; label: string; value_int: number | null; value_bool: boolean | null; description: string | null }
 
 export async function getPricingSettingsAction(): Promise<AdminPricingSettingRow[]> {
+  await requireAdmin()
   const { data, error } = await supabaseRead.from('pricing_settings').select('key,label,value_int,value_bool,description').order('key')
   if (error) throw new Error(`Failed to fetch pricing settings: ${error.message}`)
   return data ?? []
 }
 
-export async function updateDynamicPriceAction(type: 'setting' | 'service_weekend', id: string, value: number | null, reason: string): Promise<{ success: boolean; error?: string }> {
+export async function updateDynamicPriceAction(type: 'setting' | 'service_weekend', id: string, value: number | null, reason: string): Promise<{
+  success: boolean; error?: string }> {
+  const user = await requireAdmin()
   if (!id || reason?.trim().length < 10 || (value !== null && (!Number.isInteger(value) || value < 0 || value > 2147483647))) return { success: false, error: 'Invalid value or reason' }
-  const auth = await createServerClient()
-  const { data, error: authError } = await auth.auth.getUser()
-  if (authError || !data?.user) return { success: false, error: 'Authentication required' }
-  const { error } = await supabaseAdmin.rpc('update_dynamic_price', { p_type: type, p_id: id, p_value: value, p_reason: reason.trim(), p_user: data.user.id })
+  const { error } = await supabaseAdmin.rpc('update_dynamic_price', { p_type: type, p_id: id, p_value: value, p_reason: reason.trim(), p_user: user.id })
   if (error) return { success: false, error: error.message }
   revalidatePath('/admin/pricing')
   return { success: true }
@@ -2287,7 +2331,9 @@ export async function updateServicePriceAction(
   id: string,
   newPrice: number,
   reason: string
-): Promise<{ success: boolean; error?: string }> {
+): Promise<{
+  success: boolean; error?: string }> {
+  await requireAdmin()
   const trimmedReason = reason?.trim() ?? ''
   if (!id) return { success: false, error: 'Service ID မရှိပါ' }
   if (!Number.isFinite(newPrice) || newPrice < 1000) {
@@ -2316,11 +2362,8 @@ export async function updateServicePriceAction(
 
   if (updErr) return { success: false, error: updErr.message }
 
-  const authClient = await createServerClient()
-  const {
-    data: { user },
-  } = await authClient.auth.getUser()
-  const changedBy = user?.id ?? null
+  const user = await requireAdmin()
+  const changedBy = user.id
 
   const { error: insErr } = await supabaseAdmin.from('pricing_audit_log').insert({
     entity_type: 'service',
@@ -2346,7 +2389,9 @@ export async function updateAddonPriceAction(
   id: string,
   newPrice: number,
   reason: string
-): Promise<{ success: boolean; error?: string }> {
+): Promise<{
+  success: boolean; error?: string }> {
+  await requireAdmin()
   const trimmedReason = reason?.trim() ?? ''
   if (!id) return { success: false, error: 'Add-on ID မရှိပါ' }
   if (!Number.isFinite(newPrice) || newPrice < 1000) {
@@ -2375,11 +2420,8 @@ export async function updateAddonPriceAction(
 
   if (updErr) return { success: false, error: updErr.message }
 
-  const authClient = await createServerClient()
-  const {
-    data: { user },
-  } = await authClient.auth.getUser()
-  const changedBy = user?.id ?? null
+  const user = await requireAdmin()
+  const changedBy = user.id
 
   const { error: insErr } = await supabaseAdmin.from('pricing_audit_log').insert({
     entity_type: 'addon',
@@ -2406,6 +2448,7 @@ export async function updateAddonPriceAction(
  * Get feedback for a booking (admin view)
  */
 export async function getFeedbackForBookingAction(bookingId: string) {
+  await requireAdmin()
   const supabase = supabaseAdmin
   const { data, error } = await supabase
     .from('order_feedback')
@@ -2421,6 +2464,7 @@ export async function getFeedbackForBookingAction(bookingId: string) {
  * Mark survey SMS as sent by ops (after 2-step modal confirmation)
  */
 export async function markSurveySmsSentAction(bookingId: string) {
+  await requireAdmin()
   const supabase = supabaseAdmin
   
   const { error } = await supabase
@@ -2441,6 +2485,7 @@ export async function submitOpsFeedbackAction(input: {
   comment?: string
   customerPhone?: string
 }) {
+  await requireAdmin()
   const supabase = supabaseAdmin
   
   // Get worker_id from lead assignment
@@ -2475,6 +2520,7 @@ export async function submitOpsFeedbackAction(input: {
  * Reads from order_feedback table (V3 SPEC system, NOT worker_feedback Apr 20 P0.4)
  */
 export async function getRecentFeedbackByWorkerAction(workerId: string) {
+  await requireAdmin()
   const supabase = supabaseAdmin
   const { data, error } = await supabase
     .from('order_feedback')

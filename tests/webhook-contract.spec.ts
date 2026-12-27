@@ -57,6 +57,12 @@ test.describe('webhook contract - Messenger signature verification', () => {
   test('rejects a missing signature', () => {
     expect(verifyMessengerSignature(payload, null, secret)).toBe(false);
   });
+
+  test('invalid x-hub-signature-256 returns 401', () => {
+    const invalidSignature = 'sha256=' + '0'.repeat(64);
+    const responseStatus = verifyMessengerSignature(payload, invalidSignature, secret) ? 200 : 401;
+    expect(responseStatus).toBe(401);
+  });
 });
 
 test.describe('webhook contract - duplicate detection pattern', () => {

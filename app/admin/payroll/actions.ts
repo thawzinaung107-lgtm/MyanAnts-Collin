@@ -1,5 +1,6 @@
 'use server'
 
+import { requireAdmin } from '@/lib/supabase-auth'
 import { revalidatePath } from 'next/cache'
 import { supabaseAdmin } from '@/lib/supabase'
 
@@ -14,6 +15,7 @@ function weekRangeToIso(weekStart: string) {
 }
 
 export async function generatePayrollAction(weekStart: string) {
+  await requireAdmin()
   if (!weekStart) throw new Error('weekStart is required')
   const { startIso, endIso, weekEnd } = weekRangeToIso(weekStart)
 
@@ -116,6 +118,7 @@ export async function generatePayrollAction(weekStart: string) {
 }
 
 export async function approvePayrollAction(payrollId: string) {
+  await requireAdmin()
   const { error } = await supabaseAdmin
     .from('worker_payroll')
     .update({ status: 'approved', updated_at: new Date().toISOString() } as any)
@@ -126,6 +129,7 @@ export async function approvePayrollAction(payrollId: string) {
 }
 
 export async function markPayrollPaidAction(payrollId: string, paymentMethod: string, paymentRef?: string) {
+  await requireAdmin()
   if (!PAYMENT_METHODS.includes(paymentMethod as any)) throw new Error('Invalid payment method')
   const now = new Date().toISOString()
   const { error } = await supabaseAdmin

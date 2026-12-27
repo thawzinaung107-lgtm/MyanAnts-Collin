@@ -1,3 +1,4 @@
+import { requireAdmin } from '@/lib/supabase-auth'
 import { supabaseRead } from '@/lib/supabase'
 import { withSlipPreviews, type SlipPreview } from '@/lib/payment-slips'
 import type { Booking, Customer, Service } from '@/types/database'
@@ -13,6 +14,7 @@ export type QueueBooking = Pick<Booking,
 }
 
 export async function getPaymentQueue() {
+  await requireAdmin()
   type Stored = QueueBooking & { payment_slip_path?: string | null }
   const rows: Stored[] = []
   let includeSlips = true

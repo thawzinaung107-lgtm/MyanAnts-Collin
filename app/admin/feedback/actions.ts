@@ -1,5 +1,6 @@
 'use server'
 
+import { requireAdmin } from '@/lib/supabase-auth'
 import { supabaseAdmin } from '@/lib/supabase'
 
 export interface FeedbackRow {
@@ -20,6 +21,7 @@ export interface FeedbackRow {
 }
 
 export async function getFeedbackList(): Promise<FeedbackRow[]> {
+  await requireAdmin()
   const { data: feedbacks, error } = await supabaseAdmin
     .from('feedback')
     .select('id, order_number, rating, comment, worker_name, tags, submitted_at')
@@ -77,6 +79,7 @@ export async function getFeedbackList(): Promise<FeedbackRow[]> {
 }
 
 export async function getFeedbackStats() {
+  await requireAdmin()
   const { data: all } = await supabaseAdmin
     .from('feedback')
     .select('rating, submitted_at')
@@ -97,6 +100,7 @@ export async function getFeedbackStats() {
 }
 
 export async function getFeedbackByOrderNumber(orderNumber: string) {
+  await requireAdmin()
   const key = orderNumber?.trim()
   if (!key) return null
   const { data } = await supabaseAdmin

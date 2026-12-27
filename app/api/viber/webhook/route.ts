@@ -3,13 +3,33 @@ import type { ViberWebhookEvent } from '@/lib/viber'
 import { sendText } from '@/lib/viber'
 import { supabaseAdmin } from '@/lib/supabase'
 import type { InsertMessageLog } from '@/types/database'
+import { createHmac, timingSafeEqual } from 'node:crypto'
 
 export const dynamic = 'force-dynamic'
 
 // ── POST — Viber sends all events to this single endpoint ────────────────────
 
 export async function POST(req: NextRequest) {
-  const event: ViberWebhookEvent = await req.json()
+  const rawBody = await req.text()
+  const authToken = process.env.VIBER_AUTH_TOKEN
+  const signature = req.headers.get('x-viber-content-signature')
+
+  if (authToken) {
+    const expected = createHmac('sha256', authToken).update(rawBody, 'utf8').digest()
+    const provided = signature && /^[0-9a-fA-F]{64}$/.test(signature)
+      ? Buffer.from(signature, 'hex')
+      : null
+    if (!provided || provided.length !== expected.length || !timingSafeEqual(provided, expected)) {
+      return NextResponse.json({ error: 'Invalid signature' }, { status: 401 })
+    }
+  }
+
+  let event: ViberWebhookEvent
+  try {
+    event = JSON.parse(rawBody) as ViberWebhookEvent
+  } catch {
+    return NextResponse.json({ error: 'Invalid JSON' }, { status: 400 })
+  }
 
   console.log(`[Viber] Event: ${event.event}`)
 

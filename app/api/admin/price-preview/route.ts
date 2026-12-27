@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { getDateContext, effectiveServicePrice, getPricingSettings, calculatePrice } from '@/lib/booking-engine'
 import { supabaseAdmin } from '@/lib/supabase'
+import { getAuthenticatedAdmin } from '@/lib/supabase-auth'
 
 export const dynamic = 'force-dynamic'
 
@@ -10,6 +11,10 @@ export const dynamic = 'force-dynamic'
  *
  */
 export async function POST(req: NextRequest) {
+  if (!(await getAuthenticatedAdmin())) {
+    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+  }
+
   try {
     const body = (await req.json()) as {
       service_id: string

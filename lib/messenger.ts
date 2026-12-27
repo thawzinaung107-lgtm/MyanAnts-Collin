@@ -70,20 +70,20 @@ async function sendMessage(recipientPsid: string, message: TextMessage): Promise
   })
 
   const responseBody = await res.clone().json().catch(() => null)
-  await supabaseAdmin.from('webhook_error_log').insert({
-    error_message: 'DEBUG_SEND_API',
-    error_stack: null,
-    event_data: {
-      recipientPsid,
-      messageKeys: Object.keys(message),
-      hasQuickReplies: !!(message as any).quick_replies,
-      quickRepliesCount: (message as any).quick_replies?.length ?? 0,
-      responseStatus: res.status,
-      responseBody,
-    },
-  })
 
   if (!res.ok) {
+    await supabaseAdmin.from('webhook_error_log').insert({
+      error_message: 'Messenger Send API request failed',
+      error_stack: null,
+      event_data: {
+        recipientPsid,
+        messageKeys: Object.keys(message),
+        hasQuickReplies: !!(message as any).quick_replies,
+        quickRepliesCount: (message as any).quick_replies?.length ?? 0,
+        responseStatus: res.status,
+        responseBody,
+      },
+    })
     const err = responseBody
     throw new Error(`Messenger API error: ${JSON.stringify(err)}`)
   }

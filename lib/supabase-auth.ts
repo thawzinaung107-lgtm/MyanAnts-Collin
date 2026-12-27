@@ -28,3 +28,18 @@ export async function createServerClient() {
     },
   })
 }
+
+/** Return the currently authenticated Supabase user, if any. */
+export async function getAuthenticatedAdmin() {
+  const supabase = await createServerClient()
+  const { data, error } = await supabase.auth.getUser()
+  if (error) return null
+  return data?.user ?? null
+}
+
+/** Require an authenticated admin request. */
+export async function requireAdmin() {
+  const user = await getAuthenticatedAdmin()
+  if (!user) throw new Error('Unauthorized')
+  return user
+}

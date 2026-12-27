@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { supabaseAdmin } from '@/lib/supabase'
 import { sanitizePhone } from '@/lib/phone-utils'
+import { getAuthenticatedAdmin } from '@/lib/supabase-auth'
 
 /** All plausible `customers.phone` values for one typed number (0-prefixed vs stripped, etc.). */
 function customerPhoneLookupVariants(input: string): string[] {
@@ -34,6 +35,10 @@ export const revalidate = 0
  * Used by NewBookingForm to pre-fill customer info on phone entry.
  */
 export async function GET(req: NextRequest) {
+  if (!(await getAuthenticatedAdmin())) {
+    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+  }
+
   const raw = req.nextUrl.searchParams.get('phone')?.trim() ?? ''
   const variants = customerPhoneLookupVariants(raw)
 

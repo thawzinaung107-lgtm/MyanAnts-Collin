@@ -1,7 +1,7 @@
 'use server'
 
 import { revalidatePath } from 'next/cache'
-import { createServerClient } from '@/lib/supabase-auth'
+import { requireAdmin } from '@/lib/supabase-auth'
 import { supabaseAdmin } from '@/lib/supabase'
 import {
   getPaymentSettings,
@@ -13,18 +13,17 @@ import {
 export type AdminPaymentSettingRow = PaymentSetting
 
 export async function getPaymentSettingsAction(): Promise<AdminPaymentSettingRow[]> {
+  await requireAdmin()
   return getPaymentSettings()
 }
 
 export async function savePaymentSettingsAction(
   input: PaymentSettingsInput[]
-): Promise<{ success: boolean; error?: string }> {
+): Promise<{
+  success: boolean; error?: string }> {
+  const user = await requireAdmin()
   const validationError = validatePaymentSettings(input)
   if (validationError) return { success: false, error: validationError }
-
-  const authClient = await createServerClient()
-  const { data: { user } } = await authClient.auth.getUser()
-  if (!user?.id) return { success: false, error: 'Admin session မတွေ့ပါ' }
 
   const { data: previousRows, error: previousError } = await supabaseAdmin
     .from('payment_settings')

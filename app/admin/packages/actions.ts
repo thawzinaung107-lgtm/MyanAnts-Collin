@@ -1,5 +1,6 @@
 'use server'
 
+import { requireAdmin } from '@/lib/supabase-auth'
 import { revalidatePath } from 'next/cache'
 import { supabaseAdmin } from '@/lib/supabase'
 
@@ -14,6 +15,7 @@ export async function createPackageAction(data: {
   expiryDate: string
   workerIds: string[]
 }) {
+  await requireAdmin()
   const { data: newPkg, error } = await supabaseAdmin
     .from('customer_packages')
     .insert({
@@ -57,6 +59,7 @@ export async function renewSameTypePackageAction(data: {
   newRemainingSessions: number
   newExpiryDate: string
 }) {
+  await requireAdmin()
   const { error } = await supabaseAdmin
     .from('customer_packages')
     .update({
@@ -71,6 +74,7 @@ export async function renewSameTypePackageAction(data: {
 }
 
 export async function expirePackageAction(packageId: string) {
+  await requireAdmin()
   const { error } = await supabaseAdmin
     .from('customer_packages')
     .update({ status: 'expired' })

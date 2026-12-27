@@ -259,7 +259,8 @@ export async function POST(req: NextRequest) {
   const rawBody = await req.text()
   const signature = req.headers.get('x-hub-signature-256')
 
-  if (!verifyMessengerSignature(rawBody, signature)) {
+  const appSecret = process.env.MESSENGER_APP_SECRET
+  if (appSecret && !verifyMessengerSignature(rawBody, signature, appSecret)) {
     try {
       await supabaseAdmin.from('webhook_error_log').insert({
         error_message: 'Invalid or missing Messenger webhook signature',

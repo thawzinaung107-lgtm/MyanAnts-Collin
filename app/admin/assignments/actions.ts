@@ -1,5 +1,6 @@
 'use server'
 
+import { requireAdmin } from '@/lib/supabase-auth'
 import { revalidatePath } from 'next/cache'
 import { assignWorkerDetailAction } from '../actions'
 
@@ -12,7 +13,9 @@ import { assignWorkerDetailAction } from '../actions'
  */
 export async function batchAssignAction(
   assignments: { bookingId: string; workerId: string }[],
-): Promise<{ bookingId: string; success: boolean; error?: string }[]> {
+): Promise<{
+  bookingId: string; success: boolean; error?: string }[]> {
+  await requireAdmin()
   const results: { bookingId: string; success: boolean; error?: string }[] = []
 
   for (const { bookingId, workerId } of assignments) {
