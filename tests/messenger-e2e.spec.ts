@@ -118,6 +118,15 @@ test.beforeEach(() => {
     mock.method(supabase.supabaseAdmin, 'from', (table: string) => new Query(table)),
     mock.method(supabase.supabaseRead, 'from', (table: string) => new Query(table)),
     mock.method(claude, 'extractBookingIntentFromHistory', async () => intent),
+    mock.method(supabase.supabaseAdmin, 'rpc', async (name: string, args: { p_date: string }) => {
+      if (name !== 'next_booking_number') throw new Error(`Unexpected RPC: ${name}`)
+      const ds = args.p_date.replace(/-/g, '')
+      const counters = tables.booking_number_counters ?? (tables.booking_number_counters = [])
+      let counter = counters.find(row => row.date_key === ds)
+      if (!counter) { counter = { date_key: ds, last_seq: 0 }; counters.push(counter) }
+      counter.last_seq++
+      return { data: `MA-${ds}-${String(counter.last_seq).padStart(3, '0')}`, error: null }
+    }),
     mock.method(claude, 'chat', async () => { chatCalls++; return 'AI fallback reply ရှင်' }),
     mock.method(global, 'fetch', async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url)

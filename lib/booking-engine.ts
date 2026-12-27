@@ -390,14 +390,38 @@ export function calculatePrice(opts: {
 
 /** Generate the next MA-YYYYMMDD-NNN booking number for a given date. */
 export async function generateBookingNumber(date: string): Promise<string> {
-  const ds = date.replace(/-/g, '') // '20260327'
-  const { count } = await supabaseAdmin
-    .from('bookings')
-    .select('id', { count: 'exact', head: true })
-    .like('booking_number', `MA-${ds}-%`)
+  const ds = date.replace(/-/g, '')
+  if (typeof supabaseAdmin.rpc === 'function') {
+    const { data, error } = await supabaseAdmin.rpc('next_booking_number', { p_date: date })
+    if (!error) {
+      if (typeof data === 'string' && /^MA-\d{8}-\d+$/.test(data) && data.startsWith(`MA-${ds}-`)) return data
+      throw new Error('next_booking_number returned an invalid booking number')
+    }
+    if (error.code !== 'PGRST202' && error.code !== '42883') {
+      throw new Error(`next_booking_number failed: ${error.message}`)
+    }
+  }
 
-  const seq = String((count ?? 0) + 1).padStart(3, '0')
-  return `MA-${ds}-${seq}`
+  let maxSeq = 0
+  const pageSize = 1000
+  for (let offset = 0; ; offset += pageSize) {
+    const { data, error } = await supabaseAdmin.from('bookings')
+      .select('booking_number')
+      .like('booking_number', `MA-${ds}-%`)
+      .order('booking_number')
+      .range(offset, offset + pageSize - 1)
+    if (error) throw new Error(`booking number lookup failed: ${error.message}`)
+    for (const row of data ?? []) {
+      const suffix = row?.booking_number?.slice(`MA-${ds}-`.length)
+      if (suffix && /^\d+$/.test(suffix)) {
+        const seq = Number(suffix)
+        if (!Number.isSafeInteger(seq) || seq >= Number.MAX_SAFE_INTEGER) throw new Error('booking number sequence exceeds safe integer range')
+        maxSeq = Math.max(maxSeq, seq)
+      }
+    }
+    if ((data?.length ?? 0) < pageSize) break
+  }
+  return `MA-${ds}-${String(maxSeq + 1).padStart(3, '0')}`
 }
 
 // ── Booking creation ──────────────────────────────────────────────────────────
@@ -416,9 +440,11 @@ export async function createBooking(
   p: PendingPayload,
   addonIds?: string[]
 ): Promise<Booking> {
-  const bookingNumber = await generateBookingNumber(p.date)
-
-  const { data: booking, error } = await supabaseAdmin
+  let bookingNumber = ''
+  let booking: Booking | null = null
+  for (let attempt = 0; attempt < 3; attempt++) {
+    bookingNumber = await generateBookingNumber(p.date)
+    const { data, error } = await supabaseAdmin
     .from('bookings')
     .insert({
       booking_number: bookingNumber,
@@ -443,7 +469,17 @@ export async function createBooking(
     .select()
     .single()
 
-  if (error) throw new Error(`createBooking INSERT failed: ${error.message}`)
+    if (error) {
+      const isBookingNumberConflict = error.code === '23505' &&
+        /\bbooking_number\b|\bbookings_booking_number_key\b/i.test(`${error.message} ${error.details ?? ''}`)
+      if (isBookingNumberConflict && attempt < 2) continue
+      throw new Error(`createBooking INSERT failed: ${error.message}`)
+    }
+    if (!data) throw new Error('createBooking INSERT failed: no booking returned')
+    booking = data as Booking
+    break
+  }
+  if (!booking) throw new Error('createBooking INSERT failed: no booking returned')
 
   // Step 2 — move to pending_assignment
   await supabaseAdmin
