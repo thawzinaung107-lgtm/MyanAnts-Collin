@@ -1,11 +1,12 @@
 # MyanAnts Agent — CLAUDE.md
 
 **Read `AGENTS.md` first — it is the single source of truth.**
-Zones, workflow, coding rules, webhook rules, and deploy policy all
-live there. This file only adds architecture pointers.
+Workflow, coding rules, webhook rules, and deploy policy live there.
+This file also provides architecture pointers.
 
-Short version: GREEN = do it freely and verify; YELLOW = draft on a
-branch and flag it; RED = stop and ask. Never deploy.
+On `feature/dev-bootstrap`, read relevant files, implement the requested
+change, run `npx tsc --noEmit` and `npm run build`, and report concisely.
+See `AGENTS.md` for the limited approval gates and staging deploy policy.
 
 ## Project
 
@@ -22,18 +23,17 @@ branch and flag it; RED = stop and ask. Never deploy.
 ## Architecture map
 
 - Main webhook: `app/api/messenger/webhook/route.ts`
-  (RED zone — read freely, change only with owner approval)
+  (preserve the guard layer and webhook rules in `AGENTS.md`)
   - `handleEvent()` → `handleFreeText()` / `handleQuickReplyPayload()`
   - `handleBookingIntent()` — sequential field collection +
-    validation + confirm card (YELLOW)
-  - `handleRebookIntent()` — last booking prefill (YELLOW)
+    validation + confirm card
+  - `handleRebookIntent()` — last booking prefill
 - AI: `lib/claude.ts` — `extractBookingIntentFromHistory()`,
-  `BookingIntent`, `MESSENGER_SYSTEM_PROMPT` (prompt changes YELLOW)
+  `BookingIntent`, `MESSENGER_SYSTEM_PROMPT`
 - Send helpers: `lib/messenger.ts` — `sendText()`,
   `sendTextWithQuickReplies()`, `TEMPLATES`
 - Business logic: `lib/booking-engine.ts` — `calculatePrice()`,
   `createBooking()`, `SHIFT_TIMES`, `effectiveServicePrice()`
-  (pricing = RED)
 - DB state: `service_requests`
   (`conversation_state`, `collected_fields_json`, `ai_reply_count`)
 

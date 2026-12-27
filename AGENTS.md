@@ -4,9 +4,8 @@
 > Read this entirely before starting. `CLAUDE.md` points here; if they
 > ever conflict, this file wins.
 >
-> Guiding idea: **move fast inside GREEN, draft carefully in YELLOW,
-> stop and ask at RED.** Do not ask permission for GREEN work — do it,
-> verify it, commit it, report it.
+> On `feature/dev-bootstrap`, implement requested dev/staging work directly,
+> preserve the technical safeguards below, verify it, and report concisely.
 
 ## Project
 
@@ -17,8 +16,9 @@
   Supabase + Vercel + Anthropic Claude API
 - **Architecture**: AI-intent-driven (NOT a state machine).
   Webhook → intent extraction → field collection → confirm → booking
-- **Owner**: Collin (Aung Paing). Only Collin merges to `main` and
-  deploys. Agents never deploy.
+- **Owner**: Collin (Aung Paing). Only Collin merges to `main`.
+  Staging deploys are allowed when explicitly requested; production
+  deploys and the production domain require explicit approval.
 - **Facebook App**: MyanAnts Booking (ID 2160271798100274),
   Development mode
 - **Business spec**: `CLAUDE_BUSINESS_SPEC.md` — read it before
@@ -34,105 +34,59 @@
 - Dev server: `npm run dev -- -H 127.0.0.1 -p 3000`
   (tmux session `myanants-dev`). Owner previews via SSH port forward.
 - Supabase CLI is installed (`supabase --version`) and logged in.
-  The linked cloud project is the **dev** project. Treat anything
-  beyond it (production data, production project) as RED.
+  The linked CLI project is the **dev** project. Staging currently uses
+  the Singapore production Supabase project (`aetzgclmriufwvvbhzoy`):
+  staging actions can affect live data. Verify targets before acting.
 
 ## Commands
 
 ```bash
 npm ci                  # install (ci, not install)
 npm run dev -- -H 127.0.0.1 -p 3000
-npx tsc --noEmit        # typecheck — must pass before commit
-npm run lint            # must pass before commit
-npm run build           # must pass before PR / handoff
+npx tsc --noEmit        # required verification for code changes
+npm run build           # required verification for code changes
+npm run lint            # run when relevant
 ```
 
 ## How to work (the fast path)
 
-1. **Start**: `git status`, read the task, check which zone the files
-   you will touch belong to.
-2. **GREEN**: just do it. No permission-asking, no plan-approval
-   round trips. Small, focused commits on a feature branch
-   (`feature/…`, `fix/…`, `refactor/…`, `docs/…`).
-3. **Verify before you claim done**: typecheck + lint for code
-   changes; build for anything structural; click through the dev
-   server for UI changes; write/run a test when logic changes.
-4. **Commit early and often** with clear messages. Never force-push,
-   never rebase `main`, never `reset --hard` on `main`, never delete
-   branches without asking.
-5. **Report**: what changed, which files, how you verified, what is
-   left. If you touched YELLOW, say so in the first line. If you hit
-   RED, stop and hand over a draft + the exact question.
-6. **Bug fixes**: investigate first (read related files, find root
-   cause), then fix, then verify. Never skip the investigation, but
-   do not wait for approval on a GREEN fix.
+1. Check `git status` and read the files relevant to the task.
+2. Implement normal edits, bug fixes, and refactors directly on
+   `feature/dev-bootstrap`, preserving the safeguards below.
+3. For code changes run `npx tsc --noEmit` and `npm run build` before
+   finishing. Run relevant tests and check UI changes as appropriate.
+4. Report the changes and verification concisely. Use ordinary Git commits
+   on `feature/dev-bootstrap` when requested or appropriate; no per-task
+   backup branch is required.
 
-## Zones
+## Approval gates and safety
 
-### GREEN — work freely, no approval needed
+Ask before production deploys or touching `agent.myanants.com`, schema or
+migration changes on live Supabase, destructive operations (including
+`rm -rf`, dropping tables or data, and force push), or installing new npm
+packages. Never run `git reset --hard` or `git checkout --`; never rebase
+`main` or retroactively edit an applied migration. Only the owner merges
+to `main`.
 
-- UI components and pages outside auth/payment paths
-- Tailwind styling, layout, copy edits in admin UI
-- TypeScript refactoring (types, interfaces, extraction)
-- Tests: unit, integration, Playwright
-- Documentation, README, spec drafting
-- Admin CRUD **display** pages (read-only views), analytics UI
-- Code cleanup / dead-code removal within deletion thresholds
-- Dev tooling that does not change production behaviour
-  (scripts, local seed data for the dev project, fixtures)
-- New **draft** migration files for the dev Supabase project,
-  tested locally / in-memory first (applying them is YELLOW, below)
+Bot routes, booking logic, pricing, admin, authentication, and middleware
+can be edited directly for the requested task on `feature/dev-bootstrap`.
+Preserve the guard layer: echo, deduplication, media bypass, max-turns,
+and hard-mute protections in webhook handlers. Preserve security controls,
+the authoritative pricing and payment rules, and the webhook rules below;
+test changes that affect them. Never put env file values or secrets in chat
+or commits. Take care with live tokens and production data.
 
-### YELLOW — draft it, flag it, owner reviews before it lands
+## Deploy
 
-Write the code, commit it on a branch, and clearly flag it. Do not
-merge, apply, or send until the owner reviews:
+When explicitly asked to deploy to `myanants-staging.vercel.app`, deploy
+directly to staging; a separate preview-then-alias approval gate is not
+required. Verify the linked project and environment targets first, and
+check the deployed staging endpoints afterward. Staging uses the live
+Supabase project noted above, so avoid destructive tests or live-data changes.
 
-- Booking flow logic (`handleBookingIntent`, `handleRebookIntent`,
-  field-collection sequencing)
-- Worker auto-assignment engine (Stage 1/2/3 info-gating)
-- Claude prompt changes (`lib/claude.ts` prompts,
-  `extractBookingIntentFromHistory`)
-- SMS templates and send paths (`lib/sms.ts`)
-- Any NEW API route under `app/api/`
-- Database schema changes and **applying** migrations
-  (`supabase db push`) — even to the dev project, show the migration
-  and a dry-run/preview first, then wait for the owner's go-ahead
-- Edge Functions / cron jobs
-- New npm dependencies (flag + stop; owner approves the package)
-
-PR / handoff title must include `YELLOW ZONE` if any YELLOW file is
-touched.
-
-### RED — stop, draft only, owner decides
-
-Never change these autonomously. Prepare a draft + explanation and
-hand over:
-
-- Webhook handlers and guard layer:
-  `app/api/messenger/webhook/route.ts`,
-  `app/api/viber/webhook/route.ts`, echo/dedup/media-bypass/
-  max-turns/hard-mute guards
-- Pricing calculation: `lib/booking-engine.ts` (`calculatePrice`,
-  `effectiveServicePrice`, `SHIFT_TIMES`), `/admin/pricing`
-  mutations, the price table itself
-- Auth / session / middleware: `middleware.ts`, `lib/supabase.ts`
-  admin client, auth helpers, admin gates, audit-log writers
-- Supabase RLS policies; editing an already-applied migration
-- Anything touching production: production Supabase project/data,
-  production env vars, live Messenger/Viber tokens
-- Env files (`.env*`) — never read values into chat, never commit
-- Deploy config (`vercel.json`) and **all deploy commands**
-- These rule files (`AGENTS.md`, `CLAUDE.md`, `.claude/`)
-
-## Deploy (owner only)
-
-Agents NEVER deploy. If asked, refuse and flag.
-
-Owner's SOP: `npx vercel --force` (preview) → test preview
-end-to-end → `npx vercel alias [preview-url] agent.myanants.com`.
-Never `npx vercel --prod`. Deployment Protection stays OFF (webhook
-needs it). Preview env vars are set separately from Production.
+Production deploys and changes or aliases to `agent.myanants.com` require
+explicit approval. Never run `npx vercel --prod`. Webhooks need Deployment
+Protection OFF; verify the setting and environment targets before deploying.
 
 ## Coding rules
 
@@ -171,40 +125,28 @@ needs it). Preview env vars are set separately from Production.
 - `next/image`: always `width`/`height` or `fill`.
 - Supabase `createClient` differs server/client/middleware — match
   the existing pattern in the file you are editing.
-- `public/` assets: do not delete or reorganize without approval.
+- `public/` assets: avoid unrelated deletion or reorganization.
 - 8hr shift = `'full_day'` (9AM–5PM), not `'morning'`.
 - Team pricing = headcount × full price (20% discount is REMOVED).
+- Payment is prepay only; preserve the existing payment requirements.
 - `conversation_state = 'closed'` is terminal — always create a new
   `service_request`, never reuse.
 - Prices: see `CLAUDE_BUSINESS_SPEC.md` / admin pricing. Old prices
   (45,000 / 65,000 / 100,000 / 140,000) are retired — never
   reactivate. Do not invent prices.
 
-## Deletion thresholds
-
-- Single-file deletion > 100 lines → flag for human review.
-- Total change deletion > 300 lines → STOP, escalate.
-
 ## Specs
 
-Feature specs live at `.spec/current/[feature-slug]/` with
-`SPEC.md` (must include a PRESERVE section: routes/UI/schema that
-must not change), `PROTECTIONS.md`, batch prompts and handoffs.
-If a PRESERVE item must change, split into a separate spec.
+Feature specs may live at `.spec/current/[feature-slug]/`; use them when
+relevant. Small tasks do not require a spec or PRESERVE boilerplate.
 Active spec: feedback-system
 (`.spec/current/feedback-system/B-PROMPT.md`).
 
 ## Subagents
 
-- `@implementor` builds from a spec, worktree-isolated, never RED.
-- `@reviewer` is read-only review: zone violations, logic errors,
-  scope drift, deletion thresholds.
+- `@implementor` builds from a spec in an isolated worktree when delegated.
+- `@reviewer` performs a read-only review for safety, logic, and scope.
 - Never combine implement + review in one invocation.
-
-## Self-reflection
-
-On every bug/finding, before fixing: tactical or systemic? Is there
-a faster/better approach? Does the spec need pre-correction?
 
 ## Launch order
 
