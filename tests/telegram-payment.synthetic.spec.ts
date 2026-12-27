@@ -1,4 +1,5 @@
-import { expect, test } from '@playwright/test'
+import { expect } from '@playwright/test'
+import { test } from '@/tests/helpers/server-action-context'
 import { mock } from 'node:test'
 import cache from 'next/cache'
 import { confirmPaymentAction } from '@/app/admin/actions'
