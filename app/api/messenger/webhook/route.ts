@@ -38,6 +38,121 @@ import {
 const VERIFY_TOKEN = process.env.MESSENGER_VERIFY_TOKEN!
 const DEFAULT_BRANCH = 'yangon' as const
 const HISTORY_WINDOW = 10
+type MessengerShift = 'morning' | 'noon' | 'full_day'
+
+function parseStoredShift(value: unknown): MessengerShift | undefined {
+  return value === 'morning' || value === 'noon' || value === 'full_day'
+    ? value
+    : undefined
+}
+
+async function logWebhookError(errorMessage: string, eventData: Record<string, unknown>) {
+  console.error(`[Messenger] ${errorMessage}`, eventData)
+  try {
+    const { error } = await supabaseAdmin.from('webhook_error_log').insert({
+      error_message: errorMessage,
+      error_stack: null,
+      event_data: eventData,
+    })
+    if (error) console.error('[Messenger] Failed to log webhook error:', error.message)
+  } catch (error) {
+    console.error('[Messenger] Failed to log webhook error:', error)
+  }
+}
+
+async function findCustomerIdByPsid(psid: string): Promise<string | null> {
+  const { data, error } = await supabaseAdmin
+    .from('customers')
+    .select('id')
+    .eq('messenger_psid', psid)
+    .maybeSingle()
+
+  if (error) {
+    await logWebhookError('Failed to resolve customer by Messenger PSID', { psid, error: error.message })
+    return null
+  }
+  return data?.id ?? null
+}
+
+async function persistConfirmedAddress(
+  customer: { id: string; address?: string | null; township?: string | null },
+  address: string,
+  township: string,
+  busStop: string,
+) {
+  if (!address && !township) return
+
+  if (address) {
+    const { data: existingAddress, error: lookupError } = await supabaseAdmin
+      .from('customer_addresses')
+      .select('id')
+      .eq('customer_id', customer.id)
+      .eq('address', address)
+      .limit(1)
+      .maybeSingle()
+
+    if (lookupError) {
+      await logWebhookError('Failed to look up confirmed customer address', {
+        customerId: customer.id,
+        error: lookupError.message,
+      })
+    } else if (existingAddress?.id) {
+      const { error } = await supabaseAdmin
+        .from('customer_addresses')
+        .update({ township: township || null, bus_stop: busStop || null, is_default: true })
+        .eq('id', existingAddress.id)
+      if (error) {
+        await logWebhookError('Failed to update confirmed customer address', {
+          customerId: customer.id,
+          error: error.message,
+        })
+      }
+    } else {
+      const { error: clearDefaultError } = await supabaseAdmin
+        .from('customer_addresses')
+        .update({ is_default: false })
+        .eq('customer_id', customer.id)
+        .eq('is_default', true)
+      if (clearDefaultError) {
+        await logWebhookError('Failed to clear previous default customer address', {
+          customerId: customer.id,
+          error: clearDefaultError.message,
+        })
+      }
+
+      const { error: insertError } = await supabaseAdmin.from('customer_addresses').insert({
+        customer_id: customer.id,
+        label: 'Home',
+        address,
+        township: township || null,
+        bus_stop: busStop || null,
+        is_default: true,
+      })
+      if (insertError) {
+        await logWebhookError('Failed to save confirmed customer address', {
+          customerId: customer.id,
+          error: insertError.message,
+        })
+      }
+    }
+  }
+
+  const customerUpdates: Record<string, string> = {}
+  if (township && !customer?.township) customerUpdates.township = township
+  if (address && !customer?.address) customerUpdates.address = address
+  if (Object.keys(customerUpdates).length) {
+    const { error } = await supabaseAdmin
+      .from('customers')
+      .update({ ...customerUpdates, updated_at: new Date().toISOString() })
+      .eq('id', customer.id)
+    if (error) {
+      await logWebhookError('Failed to update confirmed customer location', {
+        customerId: customer.id,
+        error: error.message,
+      })
+    }
+  }
+}
 
 // ── GET — webhook verification ───────────────────────────────────────────────
 
@@ -114,7 +229,29 @@ async function getOrCreateServiceRequest(psid: string, recipientId: string) {
     .limit(1)
     .maybeSingle()
 
-  if (existing) return existing
+  if (existing) {
+    if (existing?.customer_id) return existing
+    const customerId = await findCustomerIdByPsid(psid)
+    if (!customerId) return existing
+
+    const { data: attached, error: attachError } = await supabaseAdmin
+      .from('service_requests')
+      .update({ customer_id: customerId, updated_at: new Date().toISOString() })
+      .eq('id', existing.id)
+      .select('*')
+      .single()
+    if (attachError) {
+      await logWebhookError('Failed to attach customer to service request', {
+        psid,
+        serviceRequestId: existing.id,
+        error: attachError.message,
+      })
+      return existing
+    }
+    return attached
+  }
+
+  const customerId = await findCustomerIdByPsid(psid)
 
   const { data: created, error } = await supabaseAdmin
     .from('service_requests')
@@ -123,6 +260,7 @@ async function getOrCreateServiceRequest(psid: string, recipientId: string) {
       source_channel: 'messenger',
       reply_channel: 'messenger',
       reply_channel_user_id: psid,
+      customer_id: customerId,
       status: 'new',
       conversation_state: 'new',
       collected_fields_json: {},
@@ -166,7 +304,9 @@ async function buildServiceQuickReplies(teamSize = 1): Promise<QuickReply[]> {
     vip8hr: findPrice(8, 'vip', 160000),
   }
   const mkTitle = (label: string, basePrice: number) =>
-    `${label} ${(basePrice * teamSize).toLocaleString('en-US')}`
+    `${label} ${(basePrice * teamSize).toLocaleString('en-US')}`.length <= 20
+      ? `${label} ${(basePrice * teamSize).toLocaleString('en-US')}`
+      : label.slice(0, 20)
 
   return [
     { content_type: 'text', title: mkTitle('3hr Std', prices.standard3hr), payload: 'SELECT_SERVICE|3hr standard' },
@@ -376,7 +516,7 @@ async function handleEvent(event: MessengerEvent): Promise<void> {
     }
 
     const quickReplies: QuickReply[] = [
-      { content_type: 'text' as const, title: 'အချိန်ပိုင်းသန့်ရှင်းရေး', payload: 'INTENT_CLEANING' },
+      { content_type: 'text' as const, title: 'သန့်ရှင်းရေး', payload: 'INTENT_CLEANING' },
       { content_type: 'text' as const, title: 'တခြားဝန်ဆောင်မှု', payload: 'INTENT_OTHER_SERVICE' },
       { content_type: 'text' as const, title: 'မေးမြန်းရန်', payload: 'INTENT_INQUIRY' },
       { content_type: 'text' as const, title: 'Booking စစ်ရန်', payload: 'INTENT_STATUS' },
@@ -611,7 +751,7 @@ async function handleQuickReplyPayload(
       intent: 'booking',
       service_type: typeof existingFields?.service_type === 'string' ? String(existingFields?.service_type) : undefined,
       date: typeof existingFields?.date === 'string' ? String(existingFields?.date) : undefined,
-      shift: existingFields?.shift === 'morning' || existingFields?.shift === 'noon' ? (existingFields.shift as 'morning' | 'noon') : undefined,
+      shift: parseStoredShift(existingFields?.shift),
       township: typeof existingFields?.township === 'string' ? String(existingFields?.township) : undefined,
       team_size: typeof existingFields?.team_size === 'number' ? Number(existingFields?.team_size) : undefined,
       bus_stop: typeof existingFields?.bus_stop === 'string' ? String(existingFields?.bus_stop) : null,
@@ -651,7 +791,7 @@ async function handleQuickReplyPayload(
       intent: 'booking',
       service_type: typeof existingFields?.service_type === 'string' ? String(existingFields?.service_type) : undefined,
       date: isoDate,
-      shift: existingFields?.shift === 'morning' || existingFields?.shift === 'noon' ? (existingFields.shift as 'morning' | 'noon') : undefined,
+      shift: parseStoredShift(existingFields?.shift),
       township: typeof existingFields?.township === 'string' ? String(existingFields?.township) : undefined,
       team_size: typeof existingFields?.team_size === 'number' ? Number(existingFields?.team_size) : undefined,
       bus_stop: typeof existingFields?.bus_stop === 'string' ? String(existingFields?.bus_stop) : null,
@@ -675,7 +815,7 @@ async function handleQuickReplyPayload(
       intent: 'booking',
       service_type: typeof existingFields?.service_type === 'string' ? String(existingFields?.service_type) : undefined,
       date: typeof existingFields?.date === 'string' ? String(existingFields?.date) : undefined,
-      shift: existingFields?.shift === 'morning' || existingFields?.shift === 'noon' ? (existingFields.shift as 'morning' | 'noon') : undefined,
+      shift: parseStoredShift(existingFields?.shift),
       township: typeof existingFields?.township === 'string' ? String(existingFields?.township) : undefined,
       team_size: typeof existingFields?.team_size === 'number' ? Number(existingFields?.team_size) : undefined,
       bus_stop: typeof existingFields?.bus_stop === 'string' ? String(existingFields?.bus_stop) : null,
@@ -733,7 +873,7 @@ async function handleQuickReplyPayload(
       intent: 'booking',
       service_type: typeof existingFields?.service_type === 'string' ? String(existingFields?.service_type) : undefined,
       date: typeof existingFields?.date === 'string' ? String(existingFields?.date) : undefined,
-      shift: existingFields?.shift === 'morning' || existingFields?.shift === 'noon' ? (existingFields.shift as 'morning' | 'noon') : undefined,
+      shift: parseStoredShift(existingFields?.shift),
       township: typeof existingFields?.township === 'string' ? String(existingFields?.township) : undefined,
       team_size: typeof existingFields?.team_size === 'number' ? Number(existingFields?.team_size) : undefined,
       bus_stop: typeof existingFields?.bus_stop === 'string' ? String(existingFields?.bus_stop) : null,
@@ -775,7 +915,7 @@ async function handleQuickReplyPayload(
       intent: 'booking',
       service_type: typeof existingFields?.service_type === 'string' ? String(existingFields?.service_type) : undefined,
       date: typeof existingFields?.date === 'string' ? String(existingFields?.date) : undefined,
-      shift: existingFields?.shift === 'morning' || existingFields?.shift === 'noon' ? (existingFields.shift as 'morning' | 'noon') : undefined,
+      shift: parseStoredShift(existingFields?.shift),
       township: typeof existingFields?.township === 'string' ? String(existingFields?.township) : undefined,
       team_size: typeof existingFields?.team_size === 'number' ? Number(existingFields?.team_size) : undefined,
       bus_stop: typeof existingFields?.bus_stop === 'string' ? String(existingFields?.bus_stop) : null,
@@ -807,8 +947,8 @@ async function handleQuickReplyPayload(
     if (payload === 'EDIT_SHIFT') {
       const { shift, ...rest } = existingFields
       if (serviceRequest?.id) { await supabaseAdmin.from('service_requests').update({ collected_fields_json: rest, updated_at: new Date().toISOString() }).eq('id', serviceRequest.id) }
-      const shiftBase = `SELECT_SHIFT|${existingFields?.service_type || ''}|${existingFields?.date || ''}|${existingFields?.township || 'unknown'}`
-      return { text: 'ဘယ်အချိန်ဆိုင်း ရွေးချယ်လိုပါသလဲရှင်?', quickReplies: [{ content_type: 'text', title: '🌅 မနက်ဆိုင်း (9AM-12PM)', payload: `${shiftBase}|morning` }, { content_type: 'text', title: '🌞 နေ့ဆိုင်း (2PM-5PM)', payload: `${shiftBase}|noon` }] }
+      const shiftBase = `SELECT_SHIFT|${existingFields?.service_type || ''}|${existingFields?.date || ''}|${typeof existingFields?.township === 'string' ? existingFields.township : ''}`
+      return { text: 'ဘယ်အချိန်ဆိုင်း ရွေးချယ်လိုပါသလဲရှင်?', quickReplies: [{ content_type: 'text', title: 'မနက် (9AM-12PM)', payload: `${shiftBase}|morning` }, { content_type: 'text', title: 'နေ့ (2PM-5PM)', payload: `${shiftBase}|noon` }] }
     }
     if (payload === 'EDIT_ADDR') {
       const { township, bus_stop, address, addr_confirmed, ...rest } = existingFields
@@ -828,8 +968,12 @@ async function handleQuickReplyPayload(
     const customer = await getOrCreateCustomer(psid)
     const serviceType = typeof fields?.service_type === 'string' ? fields.service_type : ''
     const date = typeof fields?.date === 'string' ? fields.date : ''
-    const shiftField = fields?.shift === 'morning' || fields?.shift === 'noon' ? fields.shift : 'morning'
+    const shiftField = serviceType.toLowerCase().includes('8hr')
+      ? 'full_day'
+      : (parseStoredShift(fields?.shift) ?? 'morning')
     const township = typeof fields?.township === 'string' ? fields.township : ''
+    const busStop = typeof fields?.bus_stop === 'string' ? fields.bus_stop : ''
+    const address = typeof fields?.address === 'string' ? fields.address : ''
     const teamSize = typeof fields?.team_size === 'number' ? Number(fields.team_size) : 1
     const addonPrice = typeof fields?.addon_price === 'number' ? Number(fields.addon_price) : 0
 
@@ -846,7 +990,7 @@ async function handleQuickReplyPayload(
 
     const pendingPayload: PendingPayload = {
       serviceId: service.id, serviceName: service.name, durationHours: service.duration_hours,
-      tier: service.tier, date, shift: shiftField as 'morning' | 'noon', township, teamSize,
+      tier: service.tier, date, shift: shiftField, township, teamSize,
       basePrice: priceBreakdown.basePrice, urgentFee: priceBreakdown.urgentFee,
       holidayFee: priceBreakdown.holidayFee, addonsTotal: addonPrice,
       discount: priceBreakdown.discount, totalPrice: priceBreakdown.totalPrice,
@@ -870,6 +1014,15 @@ async function handleQuickReplyPayload(
         const resolved = await resolveAddonByType(addonTypeRaw as MessengerAddonType)
         if (resolved) addonIds = Array.from({ length: q }, () => resolved.id)
       }
+    }
+
+    try {
+      await persistConfirmedAddress(customer, address.trim(), township.trim(), busStop.trim())
+    } catch (error) {
+      await logWebhookError('Confirmed address persistence failed before booking creation', {
+        customerId: customer.id,
+        error: error instanceof Error ? error.message : String(error),
+      })
     }
 
     const booking = await createBooking(customer.id, DEFAULT_BRANCH, pendingPayload, addonIds)
@@ -1057,7 +1210,8 @@ async function handleBookingIntent(
   const effectiveServiceType = intent.service_type ?? (typeof existingFields?.service_type === 'string' ? String(existingFields?.service_type) : '')
   const effectiveTeamSize = intent.team_size ?? (typeof existingFields?.team_size === 'number' ? Number(existingFields?.team_size) : 1)
   const effectiveDate = intent.date ?? (typeof existingFields?.date === 'string' ? String(existingFields?.date) : undefined)
-  const effectiveShift = intent.shift ?? (existingFields?.shift === 'morning' || existingFields?.shift === 'noon' ? (existingFields.shift as 'morning' | 'noon') : undefined)
+  const is8hrService = effectiveServiceType.toLowerCase().includes('8hr')
+  let effectiveShift = is8hrService ? 'full_day' : (intent.shift ?? parseStoredShift(existingFields?.shift))
   const effectiveTownship = intent.township ?? (typeof existingFields?.township === 'string' ? String(existingFields?.township) : '')
   const effectiveBusStop = intent.bus_stop ?? (typeof existingFields?.bus_stop === 'string' ? String(existingFields?.bus_stop) : '')
   const effectiveAddress = intent.address ?? (typeof existingFields?.address === 'string' ? String(existingFields?.address) : '')
@@ -1113,7 +1267,7 @@ async function handleBookingIntent(
   if (effectiveDate && !isDateConfirmed) {
     const formattedDate = formatDateLabel(effectiveDate)
     const isSameDay = effectiveDate === new Date().toISOString().split('T')[0]
-    const is8hr = (effectiveServiceType ?? '').toLowerCase().includes('8hr')
+    const is8hr = is8hrService
     const dateCtx = await getDateContext(effectiveDate)
     let suffix = ''
     if (isSameDay) suffix += '\n(Urgent fee 10,000 ks ပါမယ်နော်)'
@@ -1133,33 +1287,48 @@ async function handleBookingIntent(
 
   // Shift
   if (!effectiveShift) {
-    const is8hr = (effectiveServiceType ?? '').toLowerCase().includes('8hr')
+    const is8hr = is8hrService
     if (is8hr) {
+      effectiveShift = 'full_day'
       if (serviceRequest?.id) {
         await supabaseAdmin.from('service_requests').update({ collected_fields_json: { ...existingFields, shift: 'full_day' }, updated_at: new Date().toISOString() }).eq('id', serviceRequest.id)
       }
     } else {
-      const shiftBase = `SELECT_SHIFT|${effectiveServiceType}|${effectiveDate}|${effectiveTownship || 'unknown'}`
+      const shiftBase = `SELECT_SHIFT|${effectiveServiceType}|${effectiveDate}|${effectiveTownship || ''}`
       return {
         text: 'ဘယ်အချိန်ဆိုင်း ရွေးချယ်လိုပါသလဲရှင်?',
         quickReplies: [
-          { content_type: 'text', title: '🌅 မနက်ဆိုင်း (9AM-12PM)', payload: `${shiftBase}|morning` },
-          { content_type: 'text', title: '🌞 နေ့ဆိုင်း (2PM-5PM)', payload: `${shiftBase}|noon` },
+          { content_type: 'text', title: 'မနက် (9AM-12PM)', payload: `${shiftBase}|morning` },
+          { content_type: 'text', title: 'နေ့ (2PM-5PM)', payload: `${shiftBase}|noon` },
         ],
       }
     }
   }
 
   // Address
-  if (!effectiveTownship || !isAddrConfirmed) {
-    return { text: 'မြို့နယ်၊ အနီးဆုံးကားမှတ်တိုင်နဲ့ လိပ်စာ ပြောပြပေးပါ\nဥပမာ: ဗဟန်း၊ ရွှေတိဂုံဘုရားမှတ်တိုင်၊ အမှတ်(၁၂) ဗိုလ်ချုပ်လမ်း' }
+  if (!effectiveTownship) {
+    return { text: 'မြို့နယ်၊ အနီးဆုံးကားမှတ်တိုင်နဲ့ လိပ်စာ ပြောပြပေးပါရှင်\nဥပမာ: ဗဟန်း၊ ရွှေတိဂုံဘုရားမှတ်တိုင်၊ အမှတ်(၁၂) ဗိုလ်ချုပ်လမ်း' }
+  }
+
+  if (!isAddrConfirmed) {
+    const addressSummary = [effectiveAddress, effectiveTownship, effectiveBusStop]
+      .map((value) => value.trim())
+      .filter(Boolean)
+      .join('၊ ')
+    return {
+      text: `လိပ်စာ အချက်အလက် မှန်ပါသလားရှင်?\n${addressSummary}`,
+      quickReplies: [
+        { content_type: 'text', title: 'ဟုတ်ပါတယ်', payload: 'ADDR_OK' },
+        { content_type: 'text', title: 'ပြင်ရိုက်မယ်', payload: 'ADDR_REDO' },
+      ],
+    }
   }
 
   // All fields present — validate + confirm card
   const service_type = effectiveServiceType
   const date = effectiveDate!
   const township = effectiveTownship
-  const shift = ((existingFields?.shift as string) ?? effectiveShift ?? 'morning') as 'morning' | 'noon' | 'full_day'
+  const shift = effectiveShift ?? parseStoredShift(existingFields?.shift) ?? 'morning'
   const shiftForOps = shift === 'full_day' ? 'morning' : shift
   const teamSize = effectiveTeamSize
 
@@ -1253,13 +1422,29 @@ async function handleBookingIntent(
 
 async function handleShiftSelection(psid: string, payload: string): Promise<ReplyResult> {
   const [, serviceType, date, township, shiftRaw] = payload.split('|')
-  const shift = shiftRaw as 'morning' | 'noon'
-  if (!serviceType || !date || !township || !shift) return { text: TEMPLATES.humanHandoff }
+  const shift = parseStoredShift(shiftRaw)
+  if (!serviceType || !date || !shift) return { text: TEMPLATES.humanHandoff }
   const serviceRequest = await getOrCreateServiceRequest(psid, '')
   const fields = (serviceRequest?.collected_fields_json ?? {}) as Record<string, unknown>
   const teamSize = typeof fields?.team_size === 'number' ? Number(fields.team_size) : 1
+  const storedTownship = typeof fields?.township === 'string' ? fields.township.trim() : ''
+  const effectiveTownship = township?.trim() || storedTownship
+  const mergedFields = { ...fields, shift, ...(effectiveTownship ? { township: effectiveTownship } : {}) }
+  if (serviceRequest?.id) {
+    await supabaseAdmin
+      .from('service_requests')
+      .update({ collected_fields_json: mergedFields, updated_at: new Date().toISOString() })
+      .eq('id', serviceRequest.id)
+  }
   const history = await loadConversationHistory(psid)
-  return handleBookingIntent(psid, { intent: 'booking', service_type: serviceType, date, shift, township, team_size: teamSize }, history)
+  return handleBookingIntent(psid, {
+    intent: 'booking',
+    service_type: serviceType,
+    date,
+    shift,
+    township: effectiveTownship || undefined,
+    team_size: teamSize,
+  }, history)
 }
 
 // ── Inquiry ───────────────────────────────────────────────────────────────────

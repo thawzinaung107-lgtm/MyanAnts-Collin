@@ -96,7 +96,7 @@ export interface BookingIntent {
   intent: 'booking' | 'rebook' | 'inquiry' | 'job_apply' | 'status_check' | 'cancellation' | 'complaint' | 'other'
   service_type?: string
   date?: string
-  shift?: 'morning' | 'noon'
+  shift?: 'morning' | 'noon' | 'full_day'
   township?: string
   bus_stop?: string | null
   address?: string | null
@@ -141,7 +141,23 @@ function parseBookingIntentText(text: string): BookingIntent | null {
   if (firstObject < 0 || lastObject <= firstObject) return null
 
   try {
-    return JSON.parse(unfenced.slice(firstObject, lastObject + 1)) as BookingIntent
+    const parsed = JSON.parse(unfenced.slice(firstObject, lastObject + 1)) as BookingIntent
+    const customerName = typeof parsed.customer_name === 'string' ? parsed.customer_name.trim() : undefined
+    const rawPhone = typeof parsed.phone === 'string' ? parsed.phone.trim() : undefined
+    const digits = rawPhone?.replace(/[^\d+]/g, '')
+    const phone = digits?.startsWith('+959')
+      ? `09${digits.slice(4)}`
+      : digits?.startsWith('959')
+        ? `09${digits.slice(3)}`
+        : digits?.startsWith('09')
+          ? digits
+          : rawPhone
+
+    return {
+      ...parsed,
+      customer_name: customerName || undefined,
+      phone: phone || undefined,
+    }
   } catch {
     return null
   }
@@ -149,7 +165,7 @@ function parseBookingIntentText(text: string): BookingIntent | null {
 
 const INTENT_EXTRACTION_SYSTEM_PROMPT = `Current date: ${new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Yangon' })}
 All dates MUST be in this year. "မနက်ဖြန်" means tomorrow from current date. "ဒီအပတ်" means this week. NEVER use 2025.
-Extract booking/rebook/other intent from the customer message. Identify rebook intent for keywords like ထပ်ခေါ်ချင်, ပုံမှန်အတိုင်း, အရင်လိုပဲ, ပြန်ခေါ်, repeat, re-book. job_apply intent keywords: အလုပ်လျှောက်, ဝန်ထမ်းခေါ်, cleaning job, အလုပ်ရှိလား, part-time လုပ်, apply, CV ပို့, အလုပ်ခေါ်. status_check intent keywords: booking စစ်, status, ဘယ်အဆင့်, ဘာဖြစ်နေလဲ, order စစ်, ငါ့ booking, ဘယ်တော့လာမလဲ. If any required booking fields are missing, write a short natural Myanmar clarifying question in clarifying_question. Extract township, bus_stop (nearest bus stop), and address separately. Extract customer_name and phone whenever present in the customer message. Respond with valid JSON only.`
+Extract booking/rebook/other intent from the customer message. Identify rebook intent for keywords like ထပ်ခေါ်ချင်, ပုံမှန်အတိုင်း, အရင်လိုပဲ, ပြန်ခေါ်, repeat, re-book. job_apply intent keywords: အလုပ်လျှောက်, ဝန်ထမ်းခေါ်, cleaning job, အလုပ်ရှိလား, part-time လုပ်, apply, CV ပို့, အလုပ်ခေါ်. status_check intent keywords: booking စစ်, status, ဘယ်အဆင့်, ဘာဖြစ်နေလဲ, order စစ်, ငါ့ booking, ဘယ်တော့လာမလဲ. If any required booking fields are missing, write a short natural Myanmar clarifying question in clarifying_question. Extract township, bus_stop (nearest bus stop), and address separately. Extract customer_name and phone whenever present in the customer message. Normalize Myanmar phone formats such as 09..., 09 ... ..., 09-...-..., and +959... to a clean 09... value. Respond with valid JSON only.`
 
 function intentExtractionUserPrompt(userMessage: string): string {
   return `Customer message: "${userMessage}"
@@ -159,7 +175,7 @@ Respond with JSON:
   "intent": "booking" | "rebook" | "inquiry" | "job_apply" | "status_check" | "cancellation" | "complaint" | "other",
   "service_type": "string or null",
   "date": "YYYY-MM-DD or null",
-  "shift": "morning" | "noon" | null,
+  "shift": "morning" | "noon" | "full_day" | null,
   "township": "string or null",
   "bus_stop": "string or null",
   "address": "string or null",
