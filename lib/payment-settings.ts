@@ -1,5 +1,8 @@
 import { PAYMENT_DETAILS, type PaymentChoice } from '@/lib/payment-info'
 import { supabaseRead } from '@/lib/supabase'
+import { paymentInfoLinesFromSettings } from '@/lib/payment-settings-format'
+
+export { formatPaymentDetail, paymentInfoLinesFromSettings } from '@/lib/payment-settings-format'
 
 export type PaymentMethod = Exclude<PaymentChoice, 'Cash'>
 
@@ -122,20 +125,6 @@ export async function getPaymentSettings(): Promise<PaymentSetting[]> {
     console.error('[payment-settings] Read exception:', error instanceof Error ? error.message : error)
     return DEFAULT_PAYMENT_SETTINGS
   }
-}
-
-export function formatPaymentDetail(setting: PaymentSetting): string {
-  if (setting.method === 'MMQR') return `📱 MMQR: ${setting.displayName}`
-  return `🏦 ${setting.displayName}: ${setting.accountNumber ?? ''}`
-}
-
-export function paymentInfoLinesFromSettings(settings: PaymentSetting[]): string[] {
-  return [
-    'ငွေချေရန်:',
-    ...settings.filter((setting) => setting.enabled).map(formatPaymentDetail),
-    '',
-    'ကြိုတင်ငွေချေမှ ဝန်ဆောင်မှု ရရှိမှာ ဖြစ်ပါတယ်',
-  ]
 }
 
 export async function getPaymentInfoLines(): Promise<string[]> {

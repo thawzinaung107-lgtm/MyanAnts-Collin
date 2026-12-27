@@ -4,11 +4,8 @@ import { useState } from 'react'
 import { Loader2, Save } from 'lucide-react'
 import { useRouter } from 'next/navigation'
 import { useToast } from '@/app/admin/components/ToastProvider'
-import {
-  paymentInfoLinesFromSettings,
-  type PaymentSetting,
-  type PaymentSettingsInput,
-} from '@/lib/payment-settings'
+import { paymentInfoLinesFromSettings } from '@/lib/payment-settings-format'
+import type { PaymentSetting, PaymentSettingsInput } from '@/lib/payment-settings'
 import { savePaymentSettingsAction } from './actions'
 
 const labels: Record<PaymentSetting['method'], string> = {
