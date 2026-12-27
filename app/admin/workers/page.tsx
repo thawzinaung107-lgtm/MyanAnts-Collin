@@ -30,6 +30,7 @@ import { tierLabel } from '@/lib/admin-formatters'
 import { validDate } from '@/app/admin/worker-schedule/schedule'
 import type { Worker } from '@/types/database'
 import RowMenu from '../components/RowMenu'
+import { KpiLeaderboard, KpiRulesEditor } from './KpiPanels'
 
 // ── Township data ─────────────────────────────────────────────────────────────
 
@@ -710,6 +711,7 @@ export default function WorkersPage() {
 
   const [showAddModal, setShowAddModal] = useState(false)
   const [editWorker, setEditWorker] = useState<Worker | null>(null)
+  const [activeTab, setActiveTab] = useState<'workers' | 'leaderboard' | 'rules'>('workers')
 
   // ── Toast auto-dismiss ────────────────────────────────────────────────────
   useEffect(() => {
@@ -836,6 +838,30 @@ export default function WorkersPage() {
             Worker အသစ်
           </button>
         </div>
+
+        <div className="flex gap-1 border-b border-zinc-200">
+          {([
+            ['workers', 'Workers'],
+            ['leaderboard', 'KPI Leaderboard'],
+            ['rules', 'KPI Rules'],
+          ] as const).map(([tab, label]) => (
+            <button
+              key={tab}
+              type="button"
+              onClick={() => setActiveTab(tab)}
+              className={`px-4 py-2.5 text-sm font-medium border-b-2 transition-colors ${
+                activeTab === tab ? 'border-[#29b672] text-[#17834e]' : 'border-transparent text-zinc-500 hover:text-zinc-800'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        {activeTab === 'leaderboard' && <KpiLeaderboard />}
+        {activeTab === 'rules' && <KpiRulesEditor />}
+
+        {activeTab === 'workers' && <>
 
         {/* ── B) Stats Cards ── */}
         {!loading && (
@@ -1113,6 +1139,7 @@ export default function WorkersPage() {
             </div>
           </div>
         )}
+        </>}
       </div>
 
       {/* Add Worker Modal */}

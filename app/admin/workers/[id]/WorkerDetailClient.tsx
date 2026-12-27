@@ -8,6 +8,7 @@ import { resolveComplaintAction, submitComplaintAction, updateWorkerAction } fro
 import ComplaintModal from '@/app/admin/components/ComplaintModal'
 import ResolveComplaintModal from '@/app/admin/components/ResolveComplaintModal'
 import { useToast } from '@/app/admin/components/ToastProvider'
+import type { WorkerKpiReportRow } from '@/lib/kpi-server'
 
 type WorkerLike = {
   id: string
@@ -203,7 +204,7 @@ export default function WorkerDetailClient({
   complaintRows,
   recentBookings,
   openComplaints,
-  recentOrderFeedback,
+  kpi,
 }: {
   worker: WorkerLike | null
   feedbackRows: any[]
@@ -211,7 +212,7 @@ export default function WorkerDetailClient({
   complaintRows: any[]
   recentBookings: any[]
   openComplaints: number
-  recentOrderFeedback: any[]
+  kpi: WorkerKpiReportRow | null
 }) {
   const [editOpen, setEditOpen] = useState(false)
   const [showComplaintModal, setShowComplaintModal] = useState(false)
@@ -278,6 +279,21 @@ export default function WorkerDetailClient({
           />
         </div>
 
+        {kpi && (
+          <div className="bg-white border border-zinc-200 rounded-xl p-5 space-y-4">
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <div><p className="text-xs text-zinc-500 uppercase tracking-wide">Live KPI Score</p><p className="text-3xl font-bold text-zinc-900">{kpi.totalScore.toFixed(2)}</p></div>
+              <span className="rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1 text-sm font-medium text-emerald-700">{kpi.grade.replace('_', ' ')}</span>
+            </div>
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-sm">
+              <div><p className="text-xs text-zinc-400">Rating</p><p className="font-medium">{kpi.breakdown.ratingScore.toFixed(0)}/100</p></div>
+              <div><p className="text-xs text-zinc-400">Punctuality</p><p className="font-medium">{kpi.breakdown.punctualityScore.toFixed(0)}/100</p></div>
+              <div><p className="text-xs text-zinc-400">Completion</p><p className="font-medium">{kpi.breakdown.completionScore.toFixed(0)}/100</p></div>
+              <div><p className="text-xs text-zinc-400">Complaint-free</p><p className="font-medium">{kpi.breakdown.complaintFreeScore.toFixed(0)}/100</p></div>
+            </div>
+          </div>
+        )}
+
         <div className="bg-white rounded-xl border border-zinc-200 px-4 py-3 text-sm text-zinc-700">
           <span className="font-medium text-zinc-900">Payment:</span>{' '}
           {workerState?.payment_method ?? '—'}{workerState?.payment_account ? ` — ${workerState.payment_account}` : ''}
@@ -298,33 +314,6 @@ export default function WorkerDetailClient({
           </div>
         )}
 
-        {recentOrderFeedback?.length > 0 && (
-          <div className="bg-white border border-zinc-200 rounded-xl shadow-sm overflow-hidden">
-            <div className="px-5 py-3 border-b border-zinc-100 text-sm font-semibold text-zinc-700">
-              Customer Feedback (V3)
-            </div>
-            <div className="divide-y divide-zinc-100">
-              {recentOrderFeedback.map((f: any) => (
-                <div key={f?.id} className="px-5 py-3">
-                  <div className="flex items-center gap-2 text-amber-500 text-sm">
-                    {'★'.repeat(Number(f?.rating ?? 0))}{'☆'.repeat(5 - Number(f?.rating ?? 0))}
-                  </div>
-                  {f?.comment && <p className="text-sm text-zinc-700 mt-1">{f.comment}</p>}
-                  <div className="text-xs text-zinc-400 mt-2 flex items-center gap-2">
-                    <Link href={`/admin/bookings/${f?.booking_id}`} className="text-blue-600 hover:underline">
-                      {f?.booking?.booking_number ?? f?.booking_id?.slice(0, 8)}
-                    </Link>
-                    <span>·</span>
-                    <span>{f?.source === 'self_service' ? 'Customer survey' : 'Ops phone call'}</span>
-                    <span>·</span>
-                    <span>{f?.submitted_at ? new Date(f.submitted_at).toLocaleString() : '—'}</span>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-
         <div className="bg-white border border-zinc-200 rounded-xl shadow-sm overflow-hidden">
           <div className="px-5 py-3 border-b border-zinc-100 text-sm font-semibold text-zinc-700">Recent Feedback</div>
           <div className="overflow-x-auto">
@@ -342,8 +331,8 @@ export default function WorkerDetailClient({
                   <tr key={f?.id}>
                     <td className="px-4 py-2">{f?.created_at ? formatDate(f.created_at) : '—'}</td>
                     <td className="px-4 py-2"><StarRating value={Number(f?.rating ?? 0)} /></td>
-                    <td className="px-4 py-2">{f?.notes ?? '—'}</td>
-                    <td className="px-4 py-2">{f?.booking?.booking_number ?? '—'}</td>
+                    <td className="px-4 py-2">{f?.comment ?? f?.notes ?? '—'}</td>
+                    <td className="px-4 py-2"><span className="mr-2">{f?.order_number ?? f?.booking_id?.slice(0, 8) ?? '—'}</span><span className="rounded-full bg-zinc-100 px-2 py-0.5 text-[11px] text-zinc-600">{f?.source ?? 'feedback'}</span></td>
                   </tr>
                 )) : (
                   <tr><td colSpan={4} className="px-4 py-8 text-center text-zinc-400">No feedback yet</td></tr>

@@ -2,6 +2,7 @@
 
 import { requireAdmin } from '@/lib/supabase-auth'
 import { supabaseAdmin } from '@/lib/supabase'
+import { getUnifiedFeedbackRecords, type UnifiedFeedbackSource } from '@/lib/feedback-server'
 
 export interface FeedbackRow {
   id: string
@@ -18,42 +19,59 @@ export interface FeedbackRow {
   service_date: string | null
   shift: string | null
   branch: string | null
+  source: UnifiedFeedbackSource
 }
 
 export async function getFeedbackList(): Promise<FeedbackRow[]> {
   await requireAdmin()
-  const { data: feedbacks, error } = await supabaseAdmin
-    .from('feedback')
-    .select('id, order_number, rating, comment, worker_name, tags, submitted_at')
-    .order('submitted_at', { ascending: false })
+  const feedbacks = await getUnifiedFeedbackRecords()
+  if (feedbacks.length === 0) return []
 
-  if (error || !feedbacks || feedbacks.length === 0) return []
+  const bookingIds = feedbacks
+    .map((f) => f?.booking_id)
+    .filter(Boolean) as string[]
 
   const orderNumbers = feedbacks
     .map((f) => String(f?.order_number ?? '').trim())
     .filter(Boolean)
 
-  const { data: bookings } = await supabaseAdmin
+  const { data: bookings, error: bookingsError } = await supabaseAdmin
     .from('bookings')
-    .select('booking_number, customer_id, service_date, shift, branch, service:services(name, tier)')
-    .in('booking_number', orderNumbers)
+    .select('id, booking_number, customer_id, service_date, shift, branch, service:services(name, tier)')
+    .in('id', bookingIds.length ? bookingIds : ['00000000-0000-0000-0000-000000000000'])
+
+  const { data: numberBookings, error: numberBookingsError } = orderNumbers.length
+    ? await supabaseAdmin
+        .from('bookings')
+        .select('id, booking_number, customer_id, service_date, shift, branch, service:services(name, tier)')
+        .in('booking_number', orderNumbers)
+    : { data: [] as any[] }
+  const allBookings = bookingsError || numberBookingsError
+    ? []
+    : [...(bookings ?? []), ...(numberBookings ?? [])].filter((booking, index, list) => list.findIndex((candidate) => candidate?.id === booking?.id) === index)
 
   const customerIds = Array.from(
-    new Set((bookings ?? []).map((b) => b?.customer_id).filter(Boolean))
+    new Set(allBookings.map((b) => b?.customer_id).filter(Boolean))
   ) as string[]
 
-  const { data: customers } = customerIds.length
+  const { data: customers, error: customersError } = customerIds.length
     ? await supabaseAdmin
         .from('customers')
         .select('id, name, phone')
         .in('id', customerIds)
     : { data: [] as Array<{ id: string; name: string | null; phone: string | null }> }
 
-  const customerMap = new Map((customers ?? []).map((c) => [String(c?.id ?? ''), c]))
-  const bookingMap = new Map((bookings ?? []).map((b) => [String(b?.booking_number ?? ''), b]))
+  const customerMap = new Map((customersError ? [] : customers ?? []).map((c) => [String(c?.id ?? ''), c]))
+  const workerIds = Array.from(new Set(feedbacks.map((feedback) => feedback?.worker_id).filter(Boolean))) as string[]
+  const { data: workers, error: workersError } = workerIds.length
+    ? await supabaseAdmin.from('workers').select('id, name').in('id', workerIds)
+    : { data: [] as Array<{ id: string; name: string }> }
+  const workerMap = new Map((workersError ? [] : workers ?? []).map((worker) => [String(worker?.id ?? ''), worker]))
+  const bookingMap = new Map(allBookings.map((b) => [String(b?.booking_number ?? ''), b]))
+  const bookingIdMap = new Map(allBookings.map((b) => [String(b?.id ?? ''), b]))
 
   return feedbacks.map((f) => {
-    const booking = bookingMap.get(String(f?.order_number ?? ''))
+    const booking = f?.booking_id ? bookingIdMap.get(String(f.booking_id)) : bookingMap.get(String(f?.order_number ?? ''))
     const customer = booking?.customer_id
       ? customerMap.get(String(booking.customer_id))
       : null
@@ -61,10 +79,10 @@ export async function getFeedbackList(): Promise<FeedbackRow[]> {
 
     return {
       id: String(f?.id ?? ''),
-      order_number: String(f?.order_number ?? ''),
+      order_number: String(f?.order_number ?? booking?.booking_number ?? ''),
       rating: Number(f?.rating ?? 0),
       comment: f?.comment ? String(f.comment) : null,
-      worker_name: String(f?.worker_name ?? ''),
+      worker_name: String(workerMap.get(String(f?.worker_id ?? ''))?.name ?? ''),
       tags: Array.isArray(f?.tags) ? f.tags.map((tag) => String(tag)) : [],
       submitted_at: String(f?.submitted_at ?? ''),
       customer_name: customer?.name ? String(customer.name) : null,
@@ -74,15 +92,14 @@ export async function getFeedbackList(): Promise<FeedbackRow[]> {
       service_date: booking?.service_date ? String(booking.service_date) : null,
       shift: booking?.shift ? String(booking.shift) : null,
       branch: booking?.branch ? String(booking.branch) : null,
+      source: f.source,
     }
   })
 }
 
 export async function getFeedbackStats() {
   await requireAdmin()
-  const { data: all } = await supabaseAdmin
-    .from('feedback')
-    .select('rating, submitted_at')
+  const all = await getUnifiedFeedbackRecords()
 
   if (!all || all.length === 0) {
     return { total: 0, average: 0, thisWeek: 0, lowCount: 0 }
@@ -103,10 +120,11 @@ export async function getFeedbackByOrderNumber(orderNumber: string) {
   await requireAdmin()
   const key = orderNumber?.trim()
   if (!key) return null
-  const { data } = await supabaseAdmin
+  const { data, error } = await supabaseAdmin
     .from('feedback')
     .select('*')
     .eq('order_number', key)
     .maybeSingle()
+  if (error) return null
   return data
 }

@@ -3,6 +3,7 @@
 import { revalidatePath } from 'next/cache'
 import { headers } from 'next/headers'
 import { supabaseAdmin } from '@/lib/supabase'
+import { getUnifiedFeedbackRecords, recalculateWorkerAvgRating } from '@/lib/feedback-server'
 
 export async function getBookingForReview(orderNumber: string) {
   const { data: booking, error: bookingError } = await supabaseAdmin
@@ -23,16 +24,19 @@ export async function getBookingForReview(orderNumber: string) {
   const workerName =
     (booking?.assignments as Array<{ worker?: { name?: string | null } | null }>)?.[0]?.worker?.name ?? 'အကူ'
 
-  const { data: existing } = await supabaseAdmin
+  const { data: existing, error: existingError } = await supabaseAdmin
     .from('feedback')
     .select('id')
     .eq('order_number', orderNumber)
     .maybeSingle()
 
+  const unifiedFeedback = await getUnifiedFeedbackRecords()
+  const alreadyUnified = unifiedFeedback.some((feedback) => feedback?.booking_id === booking.id || feedback?.order_number === orderNumber)
+
   return {
     order_number: booking?.booking_number ?? orderNumber,
     worker_name: workerName,
-    already_submitted: !!existing,
+    already_submitted: !existingError && (!!existing || alreadyUnified),
   }
 }
 
@@ -51,13 +55,13 @@ export async function submitFeedback(formData: {
     return { success: false, error: 'Invalid rating' }
   }
 
-  const { data: booking } = await supabaseAdmin
+  const { data: booking, error: bookingError } = await supabaseAdmin
     .from('bookings')
-    .select('id')
+    .select('id, assignments:booking_assignments(worker_id, is_lead)')
     .eq('booking_number', formData?.order_number)
     .maybeSingle()
 
-  if (!booking) {
+  if (bookingError || !booking) {
     return { success: false, error: 'Order not found' }
   }
 
@@ -77,6 +81,9 @@ export async function submitFeedback(formData: {
     }
     return { success: false, error: 'Submit failed' }
   }
+
+  const lead = (booking?.assignments as Array<{ worker_id?: string | null; is_lead?: boolean | null }> | null)?.find((assignment) => assignment?.is_lead === true)
+  if (lead?.worker_id) await recalculateWorkerAvgRating(String(lead.worker_id))
 
   revalidatePath(`/review/${formData?.order_number}`)
   return { success: true }

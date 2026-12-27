@@ -83,6 +83,22 @@ export function getMonthRange(refDate: string): { start: string; end: string } {
   }
 }
 
+/** Return the first day (inclusive) and first day of the following month in Yangon time. */
+export function getYangonMonthBounds(
+  period: 'this_month' | 'last_month',
+  now = new Date(),
+): { start: string; end: string } {
+  const today = getYangonTodayIso(now)
+  const [year, month] = today.split('-').map(Number)
+  const monthOffset = period === 'this_month' ? 0 : -1
+  const start = new Date(Date.UTC(year, month - 1 + monthOffset, 1))
+  const end = new Date(Date.UTC(year, month + monthOffset, 1))
+  return {
+    start: start.toISOString().slice(0, 10),
+    end: end.toISOString().slice(0, 10),
+  }
+}
+
 export function detectMode(s: string, e: string): ViewMode {
   if (s === e) return 'day'
   const diff =

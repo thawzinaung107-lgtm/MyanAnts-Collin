@@ -257,6 +257,9 @@ export function FeedbackClient({
                           <div className="text-amber-500">
                             {'★'.repeat(Math.max(0, Number(row.rating ?? 0)))}
                           </div>
+                          <span className="inline-flex mt-1 rounded-full px-2 py-0.5 text-[11px] bg-emerald-50 text-emerald-700">
+                            {row.source === 'order_feedback' ? 'Customer survey' : row.source === 'feedback' ? 'Review link' : 'Job completion'}
+                          </span>
                           {row.tags?.length > 0 ? (
                             <div className="flex flex-wrap gap-1 mt-1">
                               {row.tags.map((tag) => (

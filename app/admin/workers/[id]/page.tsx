@@ -1,8 +1,9 @@
 export const dynamic = 'force-dynamic'
 
 import { supabaseRead } from '@/lib/supabase'
-import { getRecentFeedbackByWorkerAction } from '../../actions'
 import WorkerDetailClient from './WorkerDetailClient'
+import { getUnifiedFeedbackRecords } from '@/lib/feedback-server'
+import { getWorkersKpiReport } from '@/lib/kpi-server'
 
 export default async function WorkerDetailPage({ params }: { params: { id: string } }) {
   const workerId = params?.id
@@ -10,18 +11,15 @@ export default async function WorkerDetailPage({ params }: { params: { id: strin
     return <div className="p-6 text-sm text-zinc-500">Worker ID မတွေ့ပါ</div>
   }
 
-  const { data: worker } = await supabaseRead
+  const { data: worker, error: workerError } = await supabaseRead
     .from('workers')
     .select('*')
     .eq('id', workerId)
     .maybeSingle()
 
-  const { data: feedbackRows } = await supabaseRead
-    .from('worker_feedback')
-    .select('id, worker_id, booking_id, rating, notes, created_at, booking:bookings(booking_number)')
-    .eq('worker_id', workerId)
-    .order('created_at', { ascending: false })
-    .limit(10)
+  const unifiedFeedback = workerError ? [] : await getUnifiedFeedbackRecords(workerId)
+  const kpiReport = await getWorkersKpiReport('all_time')
+  const kpi = kpiReport.rows.find((row) => row.worker.id === workerId) ?? null
 
   const { data: shiftRows } = await supabaseRead
     .from('worker_shifts')
@@ -43,9 +41,6 @@ export default async function WorkerDetailPage({ params }: { params: { id: strin
     .order('created_at', { ascending: false })
     .limit(20)
 
-  const recentOrderFeedbackResult = await getRecentFeedbackByWorkerAction(workerId)
-  const recentOrderFeedback = recentOrderFeedbackResult.success ? recentOrderFeedbackResult.data : []
-
   const recentBookings = (recentBookingRows ?? [])
     .map((r: any) => ({
       id: r?.booking?.id ?? r?.booking_id,
@@ -59,12 +54,12 @@ export default async function WorkerDetailPage({ params }: { params: { id: strin
   return (
     <WorkerDetailClient
       worker={(worker as any) ?? null}
-      feedbackRows={(feedbackRows as any[]) ?? []}
+      feedbackRows={(unifiedFeedback as any[]) ?? []}
       shiftRows={(shiftRows as any[]) ?? []}
       complaintRows={(complaintRows as any[]) ?? []}
       recentBookings={(recentBookings as any[]) ?? []}
       openComplaints={openComplaints}
-      recentOrderFeedback={(recentOrderFeedback as any[]) ?? []}
+      kpi={kpi}
     />
   )
 }

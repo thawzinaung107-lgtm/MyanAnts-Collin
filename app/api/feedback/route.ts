@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { supabaseAdmin } from '@/lib/supabase'
 import { isValidTokenFormat } from '@/lib/feedback-token'
+import { recalculateWorkerAvgRating } from '@/lib/feedback-server'
 
 // Simple in-memory rate limit (MVP — Vercel KV future)
 const ipAttempts = new Map<string, { count: number; resetAt: number }>()
@@ -108,6 +109,8 @@ export async function POST(req: NextRequest) {
       }
       return NextResponse.json({ error: 'server_error' }, { status: 500 })
     }
+
+    await recalculateWorkerAvgRating(String(lead.worker_id))
     
     return NextResponse.json({ success: true })
   } catch (e) {
