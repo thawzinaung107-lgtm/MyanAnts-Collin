@@ -8,12 +8,12 @@ This file is only the current state and the next tasks. If this file and AGENTS.
 - Canonical copy: `/home/agent/workspace/myanants-agent` on VPS 78.18.44.192, user `agent`
   (always use absolute paths; a root terminal's `~` is the wrong home)
 - Repo: `thawzinaung107-lgtm/MyanAnts-Collin`
-- Branch: `feature/dev-bootstrap` — all work goes here. Never commit to `main`.
+- Branch: feature/dev-bootstrap for work; main merged+pushed 2026-12-27 (ab89b97). Merge to main only at owner word..
 - Latest commit: `2034149` — human-like Telegram bot with AI-down deterministic fallback
 - Staging: https://myanants-staging.vercel.app (auto-deploys on push to `feature/dev-bootstrap`)
 - DEV Supabase project ref: `rawaipcpefqvgpjxffjs` (the CLI may label it "production" — the ref is what matters)
 - Telegram bot: `@myanantshelpui_bot`, webhook points at staging, `allowed_updates` must include `callback_query`
-- Production: UNTOUCHED. Do not merge to main, do not deploy production, do not touch production env/DB/webhook.
+- Production: staging-as-production (Singapore Supabase aetzgclmriufwvvbhzoy). Domain agent.myanants.com is the LAST launch step — only after real workers/schedules, payment-number check, Telegram secret rotation.
 
 ## Rules that must not break
 
