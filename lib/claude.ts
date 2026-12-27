@@ -1,5 +1,6 @@
 import Anthropic from '@anthropic-ai/sdk'
 import OpenAI from 'openai'
+import { DEFAULT_PRICING_SETTINGS, type PricingSettings, type ServiceRow, type AddonRow } from '@/lib/booking-engine'
 import { getMyanmarWeekdayName, getYangonTodayIso } from '@/lib/date-helpers'
 
 const client = new Anthropic({
@@ -15,7 +16,17 @@ const openaiClient = process.env.OPENAI_API_KEY
 export const MODEL = process.env.XPIKI_MODEL || 'claude-opus-5-5'
 
 // System prompt for the Messenger booking agent
-export function buildMessengerSystemPrompt(): string {
+export function buildMessengerSystemPrompt(pricing?: { services: ServiceRow[]; addons: AddonRow[]; settings: PricingSettings }): string {
+  const settings = pricing?.settings ?? DEFAULT_PRICING_SETTINGS
+  const services = pricing?.services ?? [
+    { name: '3hr Standard Cleaning', tier: 'standard', duration_hours: 3, base_price: 50000, weekend_price: null },
+    { name: '3hr VIP Cleaning', tier: 'vip', duration_hours: 3, base_price: 75000, weekend_price: null },
+    { name: '8hr Standard Cleaning', tier: 'standard', duration_hours: 8, base_price: 110000, weekend_price: 135000 },
+    { name: '8hr VIP Cleaning', tier: 'vip', duration_hours: 8, base_price: 160000, weekend_price: null },
+  ]
+  const addons = pricing?.addons ?? [{name: 'Tools Kit', price: 15000}, {name: 'Chemicals Kit', price: 25000}, {name: 'Full Pro-Kit', price: 35000}]
+  const money = (n: number) => n.toLocaleString('en-US')
+
   return `သင်က မြန်အံ့ (MyanAnts) Home Service Platform ရဲ့ AI Booking Assistant ဖြစ်ပါတယ်။ ယဥ်ကျေးပြီး ဖော်ရွေတဲ့ female assistant အနေနဲ့ customer တွေကို ဝန်ဆောင်မှု booking လုပ်ပေးပါတယ်။
 
 ယနေ့ရက်စွဲ: ${getYangonTodayIso()} (${getMyanmarWeekdayName()})
@@ -47,21 +58,17 @@ Booking field collection (one at a time, in order):
 4. township — ဘယ်မြို့နယ်
 
 Available services (booking OK):
-- 3hr Standard Cleaning — 50,000 ks
-- 3hr VIP Cleaning — 75,000 ks
-- 8hr Standard Cleaning — 110,000 ks (weekday) / 135,000 ks (weekend)
-- 8hr VIP Cleaning — 160,000 ks
-- Same-day urgent booking fee: 15,000 ks
-- Weekend / public holiday fee: 15,000 ks
-- Tools Kit: 15,000 ks | Chemicals Kit: 25,000 ks | Full Pro-Kit: 35,000 ks
-- Survey fee for Deep Cleaning / Renovation / Home Repair: 35,000 ks
+${services.map(s => `- ${s.name}: ${money(s.base_price)} ks${s.weekend_price != null ? `; weekend/holiday rate ${money(s.weekend_price)} ks` : ''}`).join('\n')}
+- Same-day urgent fee: ${money(settings.urgent_fee)} ks
+- Public holiday fee: ${money(settings.holiday_fee)} ks
+- Regular weekend fee: ${money(settings.weekend_fee)} ks; ${settings.stack_weekend_fee_on_weekend_price ? 'also applies' : 'does not apply'} when the service has an explicit weekend price.
+- Add-ons: ${addons.map(a => `${a.name}: ${money(a.price)} ks`).join(' | ')}
+- Survey fee for Deep Cleaning / Renovation / Home Repair: ${money(settings.survey_fee)} ks
 - Team pricing: headcount x full price (discount မရှိ)
-- ဥပမာ: 2x 3hr VIP = 150,000
-- ဥပမာ: 2x 8hr Standard weekday = 220,000; weekend = 270,000
 
 FAQ:
 - Overtime: ဝန်ဆောင်မှုအဖွဲ့ရောက်ပြီးမှ ညှိနှိုင်း
-- Standard 15,000 ks/hr | VIP 22,000 ks/hr
+- Standard ${money(settings.overtime_standard_rate)} ks/hr | VIP ${money(settings.overtime_vip_rate)} ks/hr
 - Standard vs VIP:
 - Standard = Training ပေးပြီးသား Specialist
 - VIP = A-Class Senior Specialist, Gold Standard Promise

@@ -27,6 +27,33 @@ export const SHIFT_TIMES = {
 export const URGENT_FEE = 15_000   // same-day booking surcharge
 export const HOLIDAY_FEE = 15_000  // public holiday surcharge
 
+export const DEFAULT_PRICING_SETTINGS = {
+  urgent_fee: 15000, holiday_fee: 15000, weekend_fee: 15000,
+  stack_weekend_fee_on_weekend_price: false, survey_fee: 35000,
+  overtime_standard_rate: 15000, overtime_vip_rate: 22000,
+}
+export type PricingSettings = typeof DEFAULT_PRICING_SETTINGS
+
+export async function getPricingSettings(): Promise<PricingSettings> {
+  const settings = { ...DEFAULT_PRICING_SETTINGS }
+  try {
+    const { data, error } = await supabaseAdmin.from('pricing_settings').select('key, value_int, value_bool')
+    if (error) return settings
+    for (const row of data ?? []) {
+      const key = row?.key as keyof PricingSettings
+      if (!(key in settings)) continue
+      if (key === 'stack_weekend_fee_on_weekend_price') {
+        if (typeof row?.value_bool === 'boolean') settings[key] = row.value_bool
+      } else if (typeof row?.value_int === 'number' && row.value_int >= 0) {
+        settings[key] = row.value_int
+      }
+    }
+  } catch (error) {
+    console.warn('[pricing] settings unavailable', error)
+  }
+  return settings
+}
+
 // ── Types ─────────────────────────────────────────────────────────────────────
 
 export interface DateContext {
@@ -319,8 +346,10 @@ export function calculatePrice(opts: {
   teamSize?: number
   pkg?: CustomerPackage | null
   addonsTotal?: number
+  pricingSettings?: PricingSettings
+  hasExplicitWeekendPrice?: boolean
 }): PriceBreakdown {
-  const { servicePrice, dateCtx, teamSize = 1, pkg, addonsTotal = 0 } = opts
+  const { servicePrice, dateCtx, teamSize = 1, pkg, addonsTotal = 0, pricingSettings = DEFAULT_PRICING_SETTINGS, hasExplicitWeekendPrice = false } = opts
 
   let basePrice = servicePrice
   let discount = 0
@@ -340,10 +369,9 @@ export function calculatePrice(opts: {
   // Team pricing: full price per worker (no headcount discount)
   const teamTotal = basePrice * Math.max(1, teamSize)
 
-  const urgentFee = dateCtx.isSameDay ? URGENT_FEE : 0
-  // Holiday fee applies to BOTH public holidays AND weekends (CLAUDE.md §2.5 updated rule).
-  // Not doubled when both conditions are true — 15,000 charged once.
-  const holidayFee = (dateCtx.isHoliday || dateCtx.isWeekend) ? HOLIDAY_FEE : 0
+  const urgentFee = dateCtx.isSameDay ? pricingSettings.urgent_fee : 0
+  const holidayFee = dateCtx.isHoliday ? pricingSettings.holiday_fee
+    : dateCtx.isWeekend && (!hasExplicitWeekendPrice || pricingSettings.stack_weekend_fee_on_weekend_price) ? pricingSettings.weekend_fee : 0
   const totalPrice = teamTotal + urgentFee + holidayFee + addonsTotal
 
   return {
@@ -625,7 +653,7 @@ export async function fetchPricingData(): Promise<{
   services: ServiceRow[]
   addons: AddonRow[]
 }> {
-  const [{ data: services }, { data: addons }] = await Promise.all([
+  const [serviceResult, addonResult] = await Promise.all([
     supabaseAdmin
       .from('services')
       .select('name, tier, duration_hours, base_price, weekend_price')
@@ -636,8 +664,8 @@ export async function fetchPricingData(): Promise<{
   ])
 
   return {
-    services: (services ?? []) as ServiceRow[],
-    addons: (addons ?? []) as AddonRow[],
+    services: (serviceResult.error ? [] : serviceResult.data ?? []) as ServiceRow[],
+    addons: (addonResult.error ? [] : addonResult.data ?? []) as AddonRow[],
   }
 }
 

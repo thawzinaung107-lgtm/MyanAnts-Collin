@@ -1,3 +1,4 @@
+import { fetchPricingData, getPricingSettings } from '@/lib/booking-engine'
 import { choosePayment, paymentKeyboardFromDb, receiveSlip, type SlipMessage } from '@/lib/telegram-payment'
 import { timingSafeEqual } from 'node:crypto'
 import { extractBookingIntentFromHistory, chat, buildMessengerSystemPrompt, type BookingIntent, type ChatMessage } from '@/lib/claude'
@@ -1154,7 +1155,10 @@ export function createSupabaseDependencies(): TelegramWebhookDependencies {
       return Boolean(data?.id)
     },
     extractIntent: extractBookingIntentFromHistory,
-    generateReply: (history, text) => chat([...history, { role: 'user', content: text }], buildMessengerSystemPrompt()),
+    generateReply: async (history, text) => {
+      const [pricing, settings] = await Promise.all([fetchPricingData(), getPricingSettings()])
+      return chat([...history, { role: 'user', content: text }], buildMessengerSystemPrompt({ ...pricing, settings }))
+    },
     sendReply: sendMessage,
     sendChatAction: (chatId) => sendChatAction(chatId),
     answerCallbackQuery,

@@ -270,6 +270,7 @@ export const TEMPLATES = {
   priceList: (params: {
     services: { name: string; tier: string; duration_hours: number; base_price: number; weekend_price: number | null }[]
     addons: { name: string; price: number }[]
+    urgentFee: number
   }) => {
     const lines = [
       `မြန်အံ့ ဝန်ဆောင်မှု စျေးနှုန်းများ 🧹`,
@@ -291,7 +292,7 @@ export const TEMPLATES = {
     }
     lines.push(
       ``,
-      `⚡ Urgent Fee (same-day): 15,000 ks`,
+      `⚡ Urgent Fee (same-day): ${MMK(params.urgentFee)}`,
       `👥 Team: headcount x full price`,
       ``,
       `Booking ချင်ရင် ဘာ ဝန်ဆောင်မှု လိုချင်ပါသလဲ? ကျွန်မ စစ်ပေးပါမယ်ရှင်!`

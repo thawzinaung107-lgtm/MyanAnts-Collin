@@ -3,13 +3,14 @@
 import { useCallback, useEffect, useState } from 'react'
 import Link from 'next/link'
 import { ArrowLeft, Loader2 } from 'lucide-react'
-import { createBrowserClient } from '@/lib/supabase-browser'
 import { formatMMK, formatDate, tierLabel } from '@/lib/admin-formatters'
 import { useToast } from '@/app/admin/components/ToastProvider'
 import {
   getPricingServicesAction,
   getPricingAddonsAction,
   getPricingAuditLogAction,
+  getPricingSettingsAction,
+  type AdminPricingSettingRow,
   type AdminPricingServiceRow,
   type AdminPricingAddonRow,
   type PricingAuditLogRow,
@@ -19,6 +20,7 @@ import EditPriceModal, { type EditPriceEntity } from './EditPriceModal'
 export default function AdminPricingPage() {
   const { showToast } = useToast()
   const [services, setServices] = useState<AdminPricingServiceRow[]>([])
+  const [settings, setSettings] = useState<AdminPricingSettingRow[]>([])
   const [addons, setAddons] = useState<AdminPricingAddonRow[]>([])
   const [auditLog, setAuditLog] = useState<PricingAuditLogRow[]>([])
   const [loading, setLoading] = useState(true)
@@ -28,14 +30,13 @@ export default function AdminPricingPage() {
   const loadData = useCallback(async () => {
     setLoadError('')
     try {
-      const browser = createBrowserClient()
-      await browser.auth.getSession()
-
-      const [svc, add, log] = await Promise.all([
+      const [svc, add, log, fees] = await Promise.all([
         getPricingServicesAction(),
         getPricingAddonsAction(),
         getPricingAuditLogAction(),
+        getPricingSettingsAction(),
       ])
+      setSettings(fees)
       setServices(svc)
       setAddons(add)
       setAuditLog(log)
@@ -115,6 +116,7 @@ export default function AdminPricingPage() {
                   <th className="px-5 py-3 font-medium">ကြာချိန်</th>
                   <th className="px-5 py-3 font-medium">အဆင့်</th>
                   <th className="px-5 py-3 font-medium">အခြေခံစျေး</th>
+                  <th className="px-5 py-3 font-medium">Weekend price</th>
                   <th className="px-5 py-3 font-medium">အခြေအနေ</th>
                 </tr>
               </thead>
@@ -138,6 +140,7 @@ export default function AdminPricingPage() {
                         {formatMMK(row.base_price)}
                       </button>
                     </td>
+                    <td className="px-5 py-3"><button type="button" className="hover:underline" onClick={() => setEditEntity({id: row.id, name: `${row.name} — Weekend`, currentPrice: row.weekend_price, type: 'service_weekend'})}>{row.weekend_price == null ? '—' : formatMMK(row.weekend_price)}</button></td>
                     <td className="px-5 py-3">
                       {row.is_active ? (
                         <span className="inline-flex items-center px-2 py-0.5 rounded-md text-xs font-medium bg-emerald-50 text-emerald-800 border border-emerald-100">
@@ -155,6 +158,16 @@ export default function AdminPricingPage() {
             </table>
           </div>
         )}
+      </section>
+
+      <section className="bg-white border border-zinc-200 rounded-xl overflow-hidden">
+        <h2 className="px-5 py-4 font-semibold">Surcharges &amp; Fees</h2>
+        {settings.map(row => <div key={row.key} className="px-5 py-3 border-t flex justify-between gap-4">
+          <div><div>{row.label}</div><div className="text-xs text-zinc-500">{row.description}</div></div>
+          <button type="button" className="hover:underline" onClick={() => setEditEntity({ id: row.key, name: row.label, currentPrice: row.value_bool == null ? row.value_int : Number(row.value_bool), isBoolean: row.value_bool != null, type: 'setting' })}>
+            {row.value_bool != null ? (row.value_bool ? 'On' : 'Off') : row.value_int == null ? '—' : formatMMK(row.value_int)}
+          </button>
+        </div>)}
       </section>
 
       {/* Addons */}
@@ -234,12 +247,12 @@ export default function AdminPricingPage() {
                     <td className="px-5 py-3 text-zinc-700 tabular-nums whitespace-nowrap">
                       {row.old_price != null ? (
                         <>
-                          {formatMMK(row.old_price)}
+                          {row.entity_name.includes('stack_weekend_fee_on_weekend_price') ? (row.old_price ? 'On' : 'Off') : formatMMK(row.old_price)}
                           <span className="text-zinc-400 mx-1">→</span>
-                          {formatMMK(row.new_price)}
+                          {row.new_price == null ? '—' : row.entity_name.includes('stack_weekend_fee_on_weekend_price') ? (row.new_price ? 'On' : 'Off') : formatMMK(row.new_price)}
                         </>
                       ) : (
-                        <>—<span className="text-zinc-400 mx-1">→</span>{formatMMK(row.new_price)}</>
+                        <>—<span className="text-zinc-400 mx-1">→</span>{row.new_price == null ? '—' : row.entity_name.includes('stack_weekend_fee_on_weekend_price') ? (row.new_price ? 'On' : 'Off') : formatMMK(row.new_price)}</>
                       )}
                     </td>
                     <td className="px-5 py-3 text-zinc-600 max-w-xs">

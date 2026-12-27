@@ -31,10 +31,16 @@ import {
   calculatePrice,
   createBooking,
   fetchPricingData,
+  getPricingSettings,
   SHIFT_TIMES,
   type PendingPayload,
 } from '@/lib/booking-engine'
 import { getNextSaturdayIso, getYangonDateOffsetIso, getYangonTodayIso } from '@/lib/date-helpers'
+
+async function liveSystemPrompt(): Promise<string> {
+  const [pricing, settings] = await Promise.all([fetchPricingData(), getPricingSettings()])
+  return buildMessengerSystemPrompt({ ...pricing, settings })
+}
 
 const VERIFY_TOKEN = process.env.MESSENGER_VERIFY_TOKEN!
 const DEFAULT_BRANCH = 'yangon' as const
@@ -759,7 +765,7 @@ async function handleQuickReplyPayload(
     return {
       text:
         'Deep Cleaning / Renovation / Home Repair ဝန်ဆောင်မှုအတွက် Survey ဆင်းကြည့်ပြီးမှ quotation ပေးပါမယ်ရှင်။\n' +
-        'Survey fee 35,000 ks ဖြစ်ပါတယ်။\n' +
+        `Survey fee ${(await getPricingSettings()).survey_fee.toLocaleString('en-US')} ks ဖြစ်ပါတယ်။\n` +
         'Survey ချိန်းချင်ရင် ပြောပြပေးပါရှင်',
     }
   }
@@ -1071,7 +1077,7 @@ async function handleQuickReplyPayload(
     const pkg = await findActivePackage(customer.id, service.id)
     const dateCtx = await getDateContext(date)
     const servicePrice = effectiveServicePrice(service, dateCtx)
-    const priceBreakdown = calculatePrice({ servicePrice, dateCtx, teamSize, pkg, addonsTotal: addonPrice })
+    const priceBreakdown = calculatePrice({ servicePrice, dateCtx, teamSize, pkg, addonsTotal: addonPrice, pricingSettings: await getPricingSettings(), hasExplicitWeekendPrice: service.weekend_price != null })
 
     const pendingPayload: PendingPayload = {
       serviceId: service.id, serviceName: service.name, durationHours: service.duration_hours,
@@ -1185,7 +1191,7 @@ async function handleFreeText(
   if (!intent) {
     const reply = await chat(
       [...history, { role: 'user', content: text }],
-      buildMessengerSystemPrompt()
+      await liveSystemPrompt()
     )
     return { text: reply }
   }
@@ -1198,7 +1204,7 @@ async function handleFreeText(
         (intent?.service_type ?? '').toLowerCase().includes('repair')
       ) {
         return {
-          text: 'Deep Cleaning / Renovation / Home Repair ဝန်ဆောင်မှုအတွက် Survey ဆင်းကြည့်ပြီးမှ quotation ပေးပါမယ်ရှင်။\nSurvey fee 35,000 ks ဖြစ်ပါတယ်။\nSurvey ချိန်းချင်ရင် ပြောပြပေးပါရှင်',
+          text: `Deep Cleaning / Renovation / Home Repair ဝန်ဆောင်မှုအတွက် Survey ဆင်းကြည့်ပြီးမှ quotation ပေးပါမယ်ရှင်။\nSurvey fee ${(await getPricingSettings()).survey_fee.toLocaleString('en-US')} ks ဖြစ်ပါတယ်။\nSurvey ချိန်းချင်ရင် ပြောပြပေးပါရှင်`,
         }
       }
       return handleBookingIntent(psid, intent, history)
@@ -1268,7 +1274,7 @@ async function handleFreeText(
       }
       const reply = await chat(
         [...history, { role: 'user', content: text }],
-      buildMessengerSystemPrompt()
+      await liveSystemPrompt()
       )
       return { text: reply }
     }
@@ -1393,12 +1399,14 @@ async function handleBookingIntent(
   // Date confirm
   if (effectiveDate && !isDateConfirmed) {
     const formattedDate = formatDateLabel(effectiveDate)
-    const isSameDay = effectiveDate === getYangonTodayIso()
-    const is8hr = is8hrService
-    const dateCtx = await getDateContext(effectiveDate)
+    const [dateCtx, settings, dateService] = await Promise.all([getDateContext(effectiveDate), getPricingSettings(), findMatchingService(effectiveServiceType)])
     let suffix = ''
-    if (isSameDay) suffix += '\n(Urgent fee 15,000 ks ပါမယ်နော်)'
-    if (is8hr && (dateCtx?.isWeekend || dateCtx?.isHoliday)) suffix += '\n(Weekend rate 135,000 ks)'
+    if (dateCtx.isSameDay) suffix += `\n(Urgent fee ${settings.urgent_fee.toLocaleString('en-US')} ks ပါမယ်နော်)`
+    if (dateService && (dateCtx.isWeekend || dateCtx.isHoliday)) {
+      const rate = effectiveServicePrice(dateService, dateCtx)
+      const fees = calculatePrice({servicePrice: rate, dateCtx, pricingSettings: settings, hasExplicitWeekendPrice: dateService.weekend_price != null})
+      suffix += `\n(Rate ${rate.toLocaleString('en-US')} ks${fees.holidayFee ? ` + fee ${fees.holidayFee.toLocaleString('en-US')} ks` : ''})`
+    }
 
     if (serviceRequest?.id) {
       await supabaseAdmin.from('service_requests').update({ collected_fields_json: { ...existingFields, date: effectiveDate, date_confirmed: false }, updated_at: new Date().toISOString() }).eq('id', serviceRequest.id)
@@ -1484,7 +1492,7 @@ async function handleBookingIntent(
   }
 
   const pkg = await findActivePackage(customer.id, service.id)
-  const priceBreakdown = calculatePrice({ servicePrice, dateCtx, teamSize, pkg, addonsTotal: addonPrice })
+  const priceBreakdown = calculatePrice({ servicePrice, dateCtx, teamSize, pkg, addonsTotal: addonPrice, pricingSettings: await getPricingSettings(), hasExplicitWeekendPrice: service.weekend_price != null })
 
   const dateLabel = formatDateLabel(date)
   const shiftLabel = SHIFT_TIMES[shift]
@@ -1516,20 +1524,20 @@ async function handleBookingIntent(
   })
 
   let quickReplies: QuickReply[] = []
-  const addonButtons = teamSize >= 2
-    ? [
-        { content_type: 'text' as const, title: '2 စုံ Pro-Kit 70,000', payload: 'ADDON_PRO_2' },
-        { content_type: 'text' as const, title: '1 စုံ Pro-Kit 35,000', payload: 'ADDON_PRO_1' },
-        { content_type: 'text' as const, title: '2 စုံ Tools 30,000', payload: 'ADDON_TOOLS_2' },
-        { content_type: 'text' as const, title: '1 စုံ Tools 15,000', payload: 'ADDON_TOOLS_1' },
-        { content_type: 'text' as const, title: 'မလိုပါ', payload: 'ADDON_NONE' },
-      ]
-    : [
-        { content_type: 'text' as const, title: 'Tools 15,000', payload: 'ADDON_TOOLS' },
-        { content_type: 'text' as const, title: 'Chemicals 25,000', payload: 'ADDON_CHEM' },
-        { content_type: 'text' as const, title: 'Pro-Kit 35,000', payload: 'ADDON_PRO' },
-        { content_type: 'text' as const, title: 'မလိုပါ', payload: 'ADDON_NONE' },
-      ]
+  const [tools, chemicals, pro] = await Promise.all([resolveAddonByType('tools'), resolveAddonByType('chemicals'), resolveAddonByType('pro_kit')])
+  const button = (label: string, price: number, quantity: number, payload: string): QuickReply => {
+    const amount = (price * quantity).toLocaleString('en-US')
+    const prefix = quantity > 1 ? `${quantity}x ` : ''
+    const title = `${prefix}${label} ${amount}`
+    return { content_type: 'text', title: title.length <= 20 ? title : `${prefix}${amount}`, payload }
+  }
+  const addonButtons: QuickReply[] = teamSize >= 2
+    ? [...(pro ? [button('Pro', pro.price, 2, 'ADDON_PRO_2'), button('Pro', pro.price, 1, 'ADDON_PRO_1')] : []),
+       ...(tools ? [button('Tools', tools.price, 2, 'ADDON_TOOLS_2'), button('Tools', tools.price, 1, 'ADDON_TOOLS_1')] : [])]
+    : [...(tools ? [button('Tools', tools.price, 1, 'ADDON_TOOLS')] : []),
+       ...(chemicals ? [button('Chem', chemicals.price, 1, 'ADDON_CHEM')] : []),
+       ...(pro ? [button('Pro', pro.price, 1, 'ADDON_PRO')] : [])]
+  addonButtons.push({ content_type: 'text', title: 'မလိုပါ', payload: 'ADDON_NONE' })
   const actionButtons: QuickReply[] = [
     { content_type: 'text', title: 'အတည်ပြု + ငွေချေမယ်', payload: 'CONFIRM_PAY' },
     { content_type: 'text', title: 'ပယ်ဖျက်', payload: 'CANCEL_BOOKING' },
@@ -1581,7 +1589,7 @@ async function handleShiftSelection(psid: string, payload: string): Promise<Repl
 async function handleInquiryIntent(): Promise<ReplyResult> {
   const { services, addons } = await fetchPricingData()
   return {
-    text: TEMPLATES.priceList({ services, addons }),
+    text: TEMPLATES.priceList({ services, addons, urgentFee: (await getPricingSettings()).urgent_fee }),
     quickReplies: [
       { content_type: 'text', title: '📅 Booking ချင်တယ်', payload: 'SELECT_SERVICE|3hr standard' },
       { content_type: 'text', title: '❓ အခြားမေးမြန်းမည်', payload: 'OTHER_INQUIRY' },
@@ -1592,7 +1600,7 @@ async function handleInquiryIntent(): Promise<ReplyResult> {
 // ── Cancellation ──────────────────────────────────────────────────────────────
 
 async function handleCancellationIntent(psid: string, history: ChatMessage[]): Promise<ReplyResult> {
-  const reply = await chat([...history, { role: 'user', content: `ဖျက်ချင်ပါတယ်` }], buildMessengerSystemPrompt())
+  const reply = await chat([...history, { role: 'user', content: `ဖျက်ချင်ပါတယ်` }], await liveSystemPrompt())
   return { text: reply }
 }
 

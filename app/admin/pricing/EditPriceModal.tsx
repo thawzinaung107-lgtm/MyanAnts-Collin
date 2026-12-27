@@ -7,13 +7,15 @@ import { useToast } from '@/app/admin/components/ToastProvider'
 import {
   updateServicePriceAction,
   updateAddonPriceAction,
+  updateDynamicPriceAction,
 } from '@/app/admin/actions'
 
 export type EditPriceEntity = {
   id: string
   name: string
-  currentPrice: number
-  type: 'service' | 'addon'
+  currentPrice: number | null
+  isBoolean?: boolean
+  type: 'service' | 'addon' | 'setting' | 'service_weekend'
 }
 
 interface Props {
@@ -31,19 +33,17 @@ export default function EditPriceModal({ isOpen, onClose, onSuccess, entity }: P
 
   useEffect(() => {
     if (isOpen && entity) {
-      setNewPrice('')
+      setNewPrice(entity.isBoolean ? String(entity.currentPrice ?? 0) : '')
       setReason('')
     }
   }, [isOpen, entity])
 
   if (!isOpen || !entity) return null
 
-  const newPriceNum = parseInt(newPrice.replace(/\D/g, ''), 10)
+  const newPriceNum = newPrice === '' ? null : Number(newPrice)
   const reasonTrim = reason.trim()
-  const isValid =
-    Number.isFinite(newPriceNum) &&
-    newPriceNum >= 1000 &&
-    reasonTrim.length >= 10
+  const isValid = reasonTrim.length >= 10 && ((entity.type === 'service_weekend' && newPriceNum === null) ||
+    (newPriceNum !== null && Number.isInteger(newPriceNum) && newPriceNum >= (entity.type === 'setting' ? 0 : 1000)))
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault()
@@ -53,8 +53,9 @@ export default function EditPriceModal({ isOpen, onClose, onSuccess, entity }: P
     try {
       const res =
         target.type === 'service'
-          ? await updateServicePriceAction(target.id, newPriceNum, reasonTrim)
-          : await updateAddonPriceAction(target.id, newPriceNum, reasonTrim)
+          ? await updateServicePriceAction(target.id, newPriceNum!, reasonTrim)
+          : target.type === 'addon' ? await updateAddonPriceAction(target.id, newPriceNum!, reasonTrim)
+          : await updateDynamicPriceAction(target.type, target.id, newPriceNum, reasonTrim)
 
       if (res.success) {
         showToast('စျေးနှုန်း သိမ်းဆည်းပြီးပါပြီ', 'success')
@@ -98,7 +99,7 @@ export default function EditPriceModal({ isOpen, onClose, onSuccess, entity }: P
                 လက်ရှိစျေး
               </label>
               <p className="mt-1 text-sm font-medium text-zinc-800 tabular-nums">
-                {formatMMK(entity.currentPrice)}
+                {entity.currentPrice === null ? '—' : entity.isBoolean ? (entity.currentPrice ? 'On' : 'Off') : formatMMK(entity.currentPrice)}
               </p>
             </div>
 
@@ -106,18 +107,15 @@ export default function EditPriceModal({ isOpen, onClose, onSuccess, entity }: P
               <label htmlFor="new-price" className="text-xs font-medium text-zinc-500 uppercase tracking-wide">
                 စျေးအသစ် <span className="text-red-500">*</span>
               </label>
-              <input
-                id="new-price"
-                type="number"
-                inputMode="numeric"
-                min={1000}
-                step={1000}
-                required
-                value={newPrice}
-                onChange={(e) => setNewPrice(e.target.value)}
-                className="mt-1 w-full rounded-lg border border-zinc-200 px-3 py-2 text-sm text-zinc-900 focus:outline-none focus:ring-2 focus:ring-zinc-300"
-                placeholder="50000"
-              />
+              {entity.isBoolean ? (
+                <select id="new-price" value={newPrice} onChange={(e) => setNewPrice(e.target.value)} className="mt-1 w-full rounded-lg border border-zinc-200 px-3 py-2">
+                  <option value="0">Off</option><option value="1">On</option>
+                </select>
+              ) : (
+                <input id="new-price" type="number" inputMode="numeric" min={entity.type === 'setting' ? 0 : 1000} step={1}
+                  required={entity.type !== 'service_weekend'} value={newPrice} onChange={(e) => setNewPrice(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-zinc-200 px-3 py-2 text-sm text-zinc-900" placeholder={entity.type === 'service_weekend' ? 'Clear for no weekend price' : '50000'} />
+              )}
             </div>
 
             <div>

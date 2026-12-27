@@ -108,6 +108,7 @@ test.beforeEach(() => {
   global.Date = FixedDate as DateConstructor
   tables = {
     services: structuredClone(services),
+    pricing_settings: [{key:'stack_weekend_fee_on_weekend_price', value_bool:false}],
     addons: [ { id: 'tools', name: 'Tools Kit', price: 15000, is_active: true }, { id: 'chem', name: 'Chemicals Kit', price: 25000, is_active: true }, { id: 'pro', name: 'Full Pro-Kit', price: 35000, is_active: true } ],
     workers: [ { id: 'worker-std', tier: 'standard', employment_status: 'active' }, { id: 'worker-vip', tier: 'vip', employment_status: 'active' } ],
     worker_schedules: ['worker-std', 'worker-vip'].flatMap(worker_id => ['2026-05-04', '2026-05-11'].map(week_start => ({ worker_id, week_start, available_days: ['mon','tue','wed','thu','fri','sat','sun'], available_shifts: ['morning','noon'] }))),
@@ -224,7 +225,7 @@ test('1c: address persistence failure does not prevent booking', async () => {
 })
 
 test('2: new customer 8hr full-day weekday and weekend', async () => {
-  for (const [psid, date, service, total] of [['new-8-weekday', '2026-05-05', '110,000', 110000], ['new-8-weekend', '2026-05-09', '135,000', 150000]] as const) {
+  for (const [psid, date, service, total] of [['new-8-weekday', '2026-05-05', '110,000', 110000], ['new-8-weekend', '2026-05-09', '135,000', 135000]] as const) {
     const card = await startBooking(psid, 8, date)
     expect(card.text).toContain('9:00 AM - 5:00 PM')
     expect(card.text).toContain(`Service: ${service} ks`)
@@ -232,6 +233,30 @@ test('2: new customer 8hr full-day weekday and weekend', async () => {
     await send(psid, { payload: 'CONFIRM_PAY' })
     expect(tables.bookings.at(-1)).toMatchObject({ shift: 'full_day', total_price: total })
   }
+})
+
+test('dynamic pricing settings and addon prices reach booking and prompt', async () => {
+  tables.pricing_settings = [
+    {key:'stack_weekend_fee_on_weekend_price', value_bool:true},
+    {key:'weekend_fee', value_int:23000}, {key:'survey_fee', value_int:41000},
+    {key:'urgent_fee', value_int:19000}, {key:'overtime_vip_rate', value_int:27000},
+  ]
+  tables.addons[0].price = 17000
+  const card = await startBooking('dynamic', 8, '2026-05-09')
+  expect(card.text).toContain('158,000 ks')
+  expect(card.quick_replies.find((r: Row) => r.payload === 'ADDON_TOOLS').title).toContain('17,000')
+  await send('dynamic', { payload: 'CONFIRM_PAY' })
+  expect(tables.bookings.at(-1)?.total_price).toBe(158000)
+  await send('survey-dynamic', { text: 'Hello' })
+  const survey = await send('survey-dynamic', { payload: 'INTENT_OTHER_SERVICE' })
+  expect(survey.text).toContain('41,000')
+  const engine = require('../lib/booking-engine')
+  const settings = await engine.getPricingSettings()
+  const pricing = await engine.fetchPricingData()
+  const prompt = claude.buildMessengerSystemPrompt({ ...pricing, settings })
+  expect(prompt).toContain('19,000')
+  expect(prompt).toContain('27,000')
+  expect(prompt).toContain('17,000')
 })
 
 function seedReturning(psid: string) {

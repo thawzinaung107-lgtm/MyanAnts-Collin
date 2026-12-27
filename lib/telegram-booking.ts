@@ -7,6 +7,7 @@ import {
   findActivePackage,
   findMatchingService,
   getDateContext,
+  getPricingSettings,
   SHIFT_TIMES,
   type PendingPayload,
 } from '@/lib/booking-engine'
@@ -305,6 +306,8 @@ export async function prepareTelegramBooking(
     teamSize,
     pkg: packageRow,
     addonsTotal: addonPrice,
+    pricingSettings: await getPricingSettings(),
+    hasExplicitWeekendPrice: service.weekend_price != null,
   })
 
   const workerCount = await countAvailableWorkers(date, shift, service.tier)

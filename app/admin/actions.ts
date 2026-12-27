@@ -2195,6 +2195,7 @@ export type AdminPricingServiceRow = {
   duration_hours: number
   tier: string
   base_price: number
+  weekend_price: number | null
   is_active: boolean
 }
 
@@ -2208,7 +2209,7 @@ export type PricingAuditLogRow = {
   entity_type: string
   entity_name: string
   old_price: number | null
-  new_price: number
+  new_price: number | null
   reason: string | null
   changed_at: string
 }
@@ -2216,7 +2217,7 @@ export type PricingAuditLogRow = {
 export async function getPricingServicesAction(): Promise<AdminPricingServiceRow[]> {
   const { data, error } = await supabaseRead
     .from('services')
-    .select('id, name, duration_hours, tier, base_price, is_active')
+    .select('id, name, duration_hours, tier, base_price, weekend_price, is_active')
     .order('display_order', { ascending: true })
 
   if (error) throw new Error(`Failed to fetch services: ${error.message}`)
@@ -2226,6 +2227,7 @@ export async function getPricingServicesAction(): Promise<AdminPricingServiceRow
     duration_hours: Number(row?.duration_hours ?? 0),
     tier: String(row?.tier ?? 'standard'),
     base_price: Number(row?.base_price ?? 0),
+    weekend_price: row?.weekend_price == null ? null : Number(row.weekend_price),
     is_active: Boolean(row?.is_active),
   }))
 }
@@ -2256,10 +2258,29 @@ export async function getPricingAuditLogAction(): Promise<PricingAuditLogRow[]> 
     entity_type: String(row?.entity_type ?? ''),
     entity_name: String(row?.entity_name ?? ''),
     old_price: row?.old_price != null ? Number(row.old_price) : null,
-    new_price: Number(row?.new_price ?? 0),
+    new_price: row?.new_price == null ? null : Number(row.new_price),
     reason: row?.reason != null ? String(row.reason) : null,
     changed_at: String(row?.changed_at ?? ''),
   }))
+}
+
+export type AdminPricingSettingRow = { key: string; label: string; value_int: number | null; value_bool: boolean | null; description: string | null }
+
+export async function getPricingSettingsAction(): Promise<AdminPricingSettingRow[]> {
+  const { data, error } = await supabaseRead.from('pricing_settings').select('key,label,value_int,value_bool,description').order('key')
+  if (error) throw new Error(`Failed to fetch pricing settings: ${error.message}`)
+  return data ?? []
+}
+
+export async function updateDynamicPriceAction(type: 'setting' | 'service_weekend', id: string, value: number | null, reason: string): Promise<{ success: boolean; error?: string }> {
+  if (!id || reason?.trim().length < 10 || (value !== null && (!Number.isInteger(value) || value < 0 || value > 2147483647))) return { success: false, error: 'Invalid value or reason' }
+  const auth = await createServerClient()
+  const { data, error: authError } = await auth.auth.getUser()
+  if (authError || !data?.user) return { success: false, error: 'Authentication required' }
+  const { error } = await supabaseAdmin.rpc('update_dynamic_price', { p_type: type, p_id: id, p_value: value, p_reason: reason.trim(), p_user: data.user.id })
+  if (error) return { success: false, error: error.message }
+  revalidatePath('/admin/pricing')
+  return { success: true }
 }
 
 export async function updateServicePriceAction(

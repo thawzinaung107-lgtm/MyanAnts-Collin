@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { getDateContext, effectiveServicePrice } from '@/lib/booking-engine'
+import { getDateContext, effectiveServicePrice, getPricingSettings, calculatePrice } from '@/lib/booking-engine'
 import { supabaseAdmin } from '@/lib/supabase'
 
 export const dynamic = 'force-dynamic'
@@ -8,13 +8,6 @@ export const dynamic = 'force-dynamic'
  * POST /api/admin/price-preview
  * Body: { service_id, addon_ids?, booking_date, worker_count? }
  *
- * PRICING RULES (per CLAUDE.md §2.5 — updated):
- *   Weekday (Mon–Fri, not holiday): base_price, NO extra fee
- *   Weekend (Sat/Sun, not holiday):  weekend_price + 10,000 weekend fee
- *   Public Holiday (any day):        weekend_price + 10,000 holiday fee
- *   Weekend + Holiday overlap:       weekend_price + 10,000 ONCE (is_holiday takes priority for label)
- *   Same-day / Urgent:               +10,000 on top of any of the above
- *   2nd worker:                      80% of service_fee (20% off)
  */
 export async function POST(req: NextRequest) {
   try {
@@ -52,10 +45,11 @@ export async function POST(req: NextRequest) {
     // ── Fetch addon prices ────────────────────────────────────────────────────
     let addon_fees = 0
     if (addon_ids.length > 0) {
-      const { data: addonRows } = await supabaseAdmin
+      const { data: addonRows, error: addonError } = await supabaseAdmin
         .from('addons')
         .select('price')
         .in('id', addon_ids)
+      if (addonError) throw new Error(addonError.message)
       addon_fees = (addonRows ?? []).reduce((sum, a) => sum + a.price, 0)
     }
 
@@ -77,17 +71,12 @@ export async function POST(req: NextRequest) {
       dateCtx,
     )
 
-    // ── Additional workers (2nd–4th): 20% off service_fee each ──────────────
-    // Formula: (worker_count - 1) × (service_fee × 80%)
-    const second_worker_fee =
-      worker_count >= 2 ? Math.round(service_fee * 0.8) * (worker_count - 1) : 0
-
-    // ── Urgent fee: +10,000 for same-day bookings ─────────────────────────────
-    const urgent_fee = dateCtx.isSameDay ? 10_000 : 0
-
-    // ── Weekend / Holiday fee: +10,000 for EITHER weekend OR holiday (not doubled)
-    // holiday takes priority for label when both conditions are true.
-    const holiday_fee = (dateCtx.isHoliday || dateCtx.isWeekend) ? 10_000 : 0
+    const settings = await getPricingSettings()
+    const breakdown = calculatePrice({ servicePrice: service_fee, dateCtx, teamSize: worker_count,
+      addonsTotal: addon_fees, pricingSettings: settings, hasExplicitWeekendPrice: service?.weekend_price != null })
+    const second_worker_fee = breakdown.basePrice - service_fee
+    const urgent_fee = breakdown.urgentFee
+    const holiday_fee = breakdown.holidayFee
 
     // ── Fee label for UI display ──────────────────────────────────────────────
     const fee_label: string = dateCtx.isHoliday
@@ -104,14 +93,14 @@ export async function POST(req: NextRequest) {
         : 'weekday'
 
     // ── Total ─────────────────────────────────────────────────────────────────
-    const total = service_fee + second_worker_fee + addon_fees + holiday_fee + urgent_fee
+    const total = breakdown.totalPrice
 
     return NextResponse.json({
       breakdown: {
         service_fee,
         second_worker_fee,
         addon_fees,
-        holiday_fee,   // 10,000 for weekends OR holidays (stored in holiday_fee DB column)
+        holiday_fee,
         urgent_fee,
         total,
         day_type,
