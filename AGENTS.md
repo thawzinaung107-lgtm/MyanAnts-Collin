@@ -205,3 +205,10 @@ Active spec: feedback-system
 
 On every bug/finding, before fixing: tactical or systemic? Is there
 a faster/better approach? Does the spec need pre-correction?
+
+## Launch order
+
+- Connecting the agent.myanants.com domain is the LAST launch step.
+  Do it only after real workers/schedules are entered, payment
+  numbers are digit-checked, and the Telegram webhook secret is
+  rotated. Never connect the domain before those are done.
