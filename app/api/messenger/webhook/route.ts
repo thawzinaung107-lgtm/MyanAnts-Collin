@@ -75,6 +75,82 @@ async function findCustomerIdByPsid(psid: string): Promise<string | null> {
   return data?.id ?? null
 }
 
+interface MessengerOpsContext {
+  customerId: string | null
+  customerPhone: string | null
+  bookingId: string | null
+}
+
+async function getMessengerOpsContext(psid: string): Promise<MessengerOpsContext> {
+  try {
+    const { data: customer, error: customerError } = await supabaseAdmin
+      .from('customers')
+      .select('id, phone')
+      .eq('messenger_psid', psid)
+      .maybeSingle()
+
+    if (customerError) {
+      console.error('[Messenger] Failed to load ops task customer context:', customerError.message)
+      return { customerId: null, customerPhone: null, bookingId: null }
+    }
+
+    if (!customer?.id) {
+      return { customerId: null, customerPhone: null, bookingId: null }
+    }
+
+    const { data: booking, error: bookingError } = await supabaseAdmin
+      .from('bookings')
+      .select('id')
+      .eq('customer_id', customer?.id)
+      .not('status', 'in', '(completed,cancelled)')
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .maybeSingle()
+
+    if (bookingError) {
+      console.error('[Messenger] Failed to load active booking for ops task:', bookingError.message)
+    }
+
+    const phone = typeof customer?.phone === 'string' && !customer.phone.startsWith('FB-')
+      ? customer.phone
+      : null
+
+    return {
+      customerId: customer?.id ?? null,
+      customerPhone: phone,
+      bookingId: booking?.id ?? null,
+    }
+  } catch (error) {
+    console.error('[Messenger] Failed to load ops task context:', error)
+    return { customerId: null, customerPhone: null, bookingId: null }
+  }
+}
+
+async function createMessengerOpsTask(task: {
+  type: string
+  bookingId: string | null
+  customerId: string | null
+  content: string
+  customerPhone: string | null
+  reason: string
+}): Promise<void> {
+  try {
+    const { error } = await supabaseAdmin.from('ops_tasks').insert({
+      type: task.type,
+      booking_id: task.bookingId,
+      customer_id: task.customerId,
+      content: task.content,
+      customer_phone: task.customerPhone,
+      reason: task.reason,
+      status: 'pending',
+    })
+
+    if (error) console.error('[Messenger] Failed to create ops task:', error.message)
+  } catch (error) {
+    console.error('[Messenger] Failed to create ops task:', error)
+  }
+}
+
 async function persistConfirmedAddress(
   customer: { id: string; address?: string | null; township?: string | null },
   address: string,
@@ -432,6 +508,16 @@ async function handleEvent(event: MessengerEvent): Promise<void> {
       message_text: '[media attachment — skipped]',
       message_type: 'attachment',
       related_booking_id: null,
+    })
+    const opsContext = await getMessengerOpsContext(psid)
+    const attachmentType = event.message?.attachments?.[0]?.type ?? 'unknown'
+    await createMessengerOpsTask({
+      type: 'messenger_media',
+      bookingId: opsContext.bookingId,
+      customerId: opsContext.customerId,
+      content: `[PSID:${psid}] Messenger ${attachmentType} attachment requires manual review.`,
+      customerPhone: opsContext.customerPhone,
+      reason: 'media_attachment',
     })
     return
   }
@@ -1131,6 +1217,48 @@ async function handleFreeText(
       const headerName = customerRow?.name ?? 'Customer'
       const body = rows.map((b) => `#${b?.booking_number} | ${b?.service_date} | ${b?.shift} | ${b?.status}`).join('\n')
       return { text: `${headerName} ရဲ့ Booking များ:\n${body}` }
+    }
+
+    case 'inquiry':
+      return handleInquiryIntent()
+
+    case 'job_apply':
+      return {
+        text:
+          'အလုပ်လျှောက်ထားချင်ရင် ကျွန်မ HR အဖွဲ့ကို ဆက်သွယ်ပေးပါရှင်။\n' +
+          'Viber: 09 765 483 929\n' +
+          'Email: ygnhr.myanants@gmail.com\n' +
+          'CV နဲ့ အချက်အလက်တွေ ပို့ပေးပါနော်။',
+      }
+
+    case 'complaint': {
+      const reply = await handleComplaintIntent(psid, text)
+      const opsContext = await getMessengerOpsContext(psid)
+      await createMessengerOpsTask({
+        type: 'messenger_complaint',
+        bookingId: opsContext.bookingId,
+        customerId: opsContext.customerId,
+        content: `[PSID:${psid}] Customer complaint via Messenger: "${text.slice(0, 480)}"`,
+        customerPhone: opsContext.customerPhone,
+        reason: 'customer_complaint',
+      })
+      return reply
+    }
+
+    case 'cancellation': {
+      const reply = await handleCancellationIntent(psid, history)
+      const opsContext = await getMessengerOpsContext(psid)
+      if (opsContext.bookingId) {
+        await createMessengerOpsTask({
+          type: 'messenger_cancellation',
+          bookingId: opsContext.bookingId,
+          customerId: opsContext.customerId,
+          content: `[PSID:${psid}] Customer requested booking cancellation via Messenger: "${text.slice(0, 480)}"`,
+          customerPhone: opsContext.customerPhone,
+          reason: 'customer_cancellation_request',
+        })
+      }
+      return reply
     }
 
     default: {
