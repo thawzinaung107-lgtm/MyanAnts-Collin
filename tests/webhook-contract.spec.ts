@@ -1,6 +1,12 @@
 import { test, expect } from '@playwright/test';
 import { createHmac } from 'node:crypto';
 import { verifyMessengerSignature } from '../lib/messenger-signature';
+import {
+  getMyanmarWeekdayName,
+  getNextSaturdayIso,
+  getYangonDateOffsetIso,
+  getYangonTodayIso,
+} from '../lib/date-helpers';
 
 /**
  * Phase 4B - MyanAnts webhook contract tests
@@ -148,6 +154,23 @@ test.describe('webhook contract - pricing values (May 2026 active)', () => {
     for (const retired of retiredValues) {
       expect(allActiveValues).not.toContain(retired);
     }
+  });
+});
+
+test.describe('Asia/Yangon date helpers', () => {
+  test('uses the Yangon calendar date after 18:00 UTC', () => {
+    const eveningUtc = new Date('2026-12-27T18:00:00.000Z');
+
+    expect(getYangonTodayIso(eveningUtc)).toBe('2026-12-28');
+    expect(getYangonDateOffsetIso(1, eveningUtc)).toBe('2026-12-29');
+    expect(getMyanmarWeekdayName(eveningUtc)).toBe('တနင်္လာ');
+  });
+
+  test('THIS_SAT stays on the same date when Yangon is already Saturday', () => {
+    const saturdayYangon = new Date('2026-12-26T00:00:00.000Z');
+
+    expect(getYangonTodayIso(saturdayYangon)).toBe('2026-12-26');
+    expect(getNextSaturdayIso(saturdayYangon)).toBe('2026-12-26');
   });
 });
 

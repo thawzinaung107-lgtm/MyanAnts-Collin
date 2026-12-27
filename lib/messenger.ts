@@ -291,7 +291,7 @@ export const TEMPLATES = {
     }
     lines.push(
       ``,
-      `⚡ Urgent Fee (same-day): 10,000 ks`,
+      `⚡ Urgent Fee (same-day): 15,000 ks`,
       `👥 Team: headcount x full price`,
       ``,
       `Booking ချင်ရင် ဘာ ဝန်ဆောင်မှု လိုချင်ပါသလဲ? ကျွန်မ စစ်ပေးပါမယ်ရှင်!`

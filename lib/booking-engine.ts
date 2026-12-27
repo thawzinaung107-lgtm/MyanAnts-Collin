@@ -6,6 +6,7 @@
 
 import { supabaseAdmin } from './supabase'
 import { logRequestEvent } from './logRequestEvent'
+import { getYangonTodayIso, getWeekdayIndexForIsoDate, getMondayIsoDate } from './date-helpers'
 import type {
   Customer,
   Service,
@@ -23,8 +24,8 @@ export const SHIFT_TIMES = {
   full_day: '9:00 AM - 5:00 PM',
 } as const
 
-export const URGENT_FEE = 10_000   // same-day booking surcharge
-export const HOLIDAY_FEE = 10_000  // public holiday surcharge
+export const URGENT_FEE = 15_000   // same-day booking surcharge
+export const HOLIDAY_FEE = 15_000  // public holiday surcharge
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -127,9 +128,8 @@ export async function getOrCreateCustomer(psid: string): Promise<Customer> {
 
 /** Return weekend / holiday / same-day flags for a given ISO date string. */
 export async function getDateContext(date: string): Promise<DateContext> {
-  const today = new Date().toISOString().split('T')[0]
-  const d = new Date(date + 'T00:00:00')
-  const dow = d.getDay() // 0=Sun, 6=Sat
+  const today = getYangonTodayIso()
+  const dow = getWeekdayIndexForIsoDate(date)
 
   const isWeekend = dow === 0 || dow === 6
   const isSameDay = date === today
@@ -187,15 +187,10 @@ export async function countAvailableWorkers(
   tier: WorkerTier
 ): Promise<number> {
   const shiftForQuery: 'morning' | 'noon' = shift === 'full_day' ? 'morning' : shift
-  const d = new Date(date + 'T00:00:00')
   const DOW_NAMES = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat']
-  const dayName = DOW_NAMES[d.getDay()]
+  const dayName = DOW_NAMES[getWeekdayIndexForIsoDate(date)]
 
-  // Monday of the target week
-  const daysToMon = d.getDay() === 0 ? -6 : 1 - d.getDay()
-  const mon = new Date(d)
-  mon.setDate(d.getDate() + daysToMon)
-  const weekStart = mon.toISOString().split('T')[0]
+  const weekStart = getMondayIsoDate(date)
 
   // Workers who have scheduled availability for that day+shift this week
   const { data: schedules } = await supabaseAdmin
@@ -299,7 +294,7 @@ export async function findActivePackage(
   customerId: string,
   serviceId: string
 ): Promise<CustomerPackage | null> {
-  const today = new Date().toISOString().split('T')[0]
+  const today = getYangonTodayIso()
 
   const { data } = await supabaseAdmin
     .from('customer_packages')
@@ -347,7 +342,7 @@ export function calculatePrice(opts: {
 
   const urgentFee = dateCtx.isSameDay ? URGENT_FEE : 0
   // Holiday fee applies to BOTH public holidays AND weekends (CLAUDE.md §2.5 updated rule).
-  // Not doubled when both conditions are true — 10,000 charged once.
+  // Not doubled when both conditions are true — 15,000 charged once.
   const holidayFee = (dateCtx.isHoliday || dateCtx.isWeekend) ? HOLIDAY_FEE : 0
   const totalPrice = teamTotal + urgentFee + holidayFee + addonsTotal
 
@@ -518,15 +513,10 @@ export async function getAvailableWorkers(
   includeConflicts = false,
 ): Promise<AvailableWorker[]> {
   const shiftForQuery: 'morning' | 'noon' = shift === 'full_day' ? 'morning' : shift
-  const d = new Date(date + 'T00:00:00')
   const DOW_NAMES = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat']
-  const dayName = DOW_NAMES[d.getDay()]
+  const dayName = DOW_NAMES[getWeekdayIndexForIsoDate(date)]
 
-  // Monday of the target week
-  const daysToMon = d.getDay() === 0 ? -6 : 1 - d.getDay()
-  const mon = new Date(d)
-  mon.setDate(d.getDate() + daysToMon)
-  const weekStart = mon.toISOString().split('T')[0]
+  const weekStart = getMondayIsoDate(date)
 
   // Step 1: workers with schedule for that week/day/shift
   const { data: schedules } = await supabaseAdmin
@@ -611,7 +601,7 @@ export function calcCancellationFee(
   service: Pick<Service, 'base_price' | 'duration_hours'>,
   serviceDate: string
 ): number {
-  const today = new Date().toISOString().split('T')[0]
+  const today = getYangonTodayIso()
   if (serviceDate !== today) return 0
   return Math.ceil(service.base_price / service.duration_hours)
 }

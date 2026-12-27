@@ -1,4 +1,5 @@
 import { GoogleGenerativeAI } from '@google/generative-ai'
+import { getMyanmarWeekdayName } from '@/lib/date-helpers'
 
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY!)
 
@@ -10,12 +11,7 @@ function getMyanmarDate(): string {
 }
 
 function getMyanmarDayName(): string {
-  const days: Record<number, string> = {
-    0: 'တနင်္ဂနွေ', 1: 'တနင်္လာ', 2: 'အင်္ဂါ', 3: 'ဗုဒ္ဓဟူး',
-    4: 'ကြာသပတေး', 5: 'သောကြာ', 6: 'စနေ'
-  }
-  const now = new Date()
-  return days[now.getDay()] ?? ''
+  return getMyanmarWeekdayName()
 }
 
 export const MESSENGER_SYSTEM_PROMPT = `သင်သည် မြန်အံ့ (MyanAnts) Home Service Platform ၏ AI Booking Assistant ဖြစ်ပါတယ်။ သင့်နာမည်က "နှင်းဝေ" ဖြစ်ပြီး ယဥ်ကျေးပြီး ဖော်ရွေတဲ့ female assistant ဖြစ်ပါတယ်။

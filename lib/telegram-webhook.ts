@@ -1,6 +1,6 @@
 import { choosePayment, paymentKeyboardFromDb, receiveSlip, type SlipMessage } from '@/lib/telegram-payment'
 import { timingSafeEqual } from 'node:crypto'
-import { extractBookingIntentFromHistory, chat, MESSENGER_SYSTEM_PROMPT, type BookingIntent, type ChatMessage } from '@/lib/claude'
+import { extractBookingIntentFromHistory, chat, buildMessengerSystemPrompt, type BookingIntent, type ChatMessage } from '@/lib/claude'
 import { answerCallbackQuery, sendChatAction, sendMessage, type TelegramInlineKeyboardMarkup } from '@/lib/telegram'
 import {
   createTelegramBooking,
@@ -1154,7 +1154,7 @@ export function createSupabaseDependencies(): TelegramWebhookDependencies {
       return Boolean(data?.id)
     },
     extractIntent: extractBookingIntentFromHistory,
-    generateReply: (history, text) => chat([...history, { role: 'user', content: text }], MESSENGER_SYSTEM_PROMPT),
+    generateReply: (history, text) => chat([...history, { role: 'user', content: text }], buildMessengerSystemPrompt()),
     sendReply: sendMessage,
     sendChatAction: (chatId) => sendChatAction(chatId),
     answerCallbackQuery,

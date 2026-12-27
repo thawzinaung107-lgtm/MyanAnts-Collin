@@ -12,7 +12,7 @@ import {
 import {
   extractBookingIntentFromHistory,
   chat,
-  MESSENGER_SYSTEM_PROMPT,
+  buildMessengerSystemPrompt,
   type ChatMessage,
   type BookingIntent,
 } from '@/lib/claude'
@@ -34,6 +34,7 @@ import {
   SHIFT_TIMES,
   type PendingPayload,
 } from '@/lib/booking-engine'
+import { getNextSaturdayIso, getYangonDateOffsetIso, getYangonTodayIso } from '@/lib/date-helpers'
 
 const VERIFY_TOKEN = process.env.MESSENGER_VERIFY_TOKEN!
 const DEFAULT_BRANCH = 'yangon' as const
@@ -362,14 +363,6 @@ function parseAddonPayload(payload: string): { addon_type: MessengerAddonType; a
   return { addon_type: row.type, addon_qty: row.qty }
 }
 
-function getNextSaturdayIso(): string {
-  const d = new Date()
-  const day = d.getDay()
-  const delta = day === 6 ? 0 : (6 - day)
-  d.setDate(d.getDate() + delta)
-  return d.toISOString().split('T')[0]
-}
-
 async function buildConfirmCardText(input: {
   name: string
   service: string
@@ -380,6 +373,9 @@ async function buildConfirmCardText(input: {
   busStop: string
   address: string
   servicePrice: number
+  urgentFee: number
+  holidayFee: number
+  addonsTotal: number
   total: number
   packageLabel?: string
   showPaymentInfo: boolean
@@ -396,6 +392,9 @@ async function buildConfirmCardText(input: {
     '───────────',
     `💰 Service: ${input.servicePrice.toLocaleString('en-US')} ks`,
   ]
+  if (input.urgentFee) lines.push(`⚡ Urgent Fee: ${input.urgentFee.toLocaleString('en-US')} ks`)
+  if (input.holidayFee) lines.push(`🎉 Holiday/Weekend Fee: ${input.holidayFee.toLocaleString('en-US')} ks`)
+  if (input.addonsTotal) lines.push(`🛠 Add-ons: ${input.addonsTotal.toLocaleString('en-US')} ks`)
   if (input.packageLabel) lines.push(`📦 ${input.packageLabel}`)
   lines.push(`စုစုပေါင်း: ${input.total.toLocaleString('en-US')} ks`, '───────────')
   if (input.showPaymentInfo) {
@@ -674,7 +673,7 @@ async function handleQuickReplyPayload(
     return {
       text:
         'Deep Cleaning / Renovation / Home Repair ဝန်ဆောင်မှုအတွက် Survey ဆင်းကြည့်ပြီးမှ quotation ပေးပါမယ်ရှင်။\n' +
-        'Survey fee 30,000 ks ဖြစ်ပါတယ်။\n' +
+        'Survey fee 35,000 ks ဖြစ်ပါတယ်။\n' +
         'Survey ချိန်းချင်ရင် ပြောပြပေးပါရှင်',
     }
   }
@@ -777,9 +776,9 @@ async function handleQuickReplyPayload(
   }
 
   if (payload === 'TODAY' || payload === 'TOMORROW' || payload === 'THIS_SAT') {
-    const date = new Date()
-    if (payload === 'TOMORROW') date.setDate(date.getDate() + 1)
-    const isoDate = payload === 'THIS_SAT' ? getNextSaturdayIso() : date.toISOString().split('T')[0]
+    const isoDate = payload === 'THIS_SAT'
+      ? getNextSaturdayIso()
+      : getYangonDateOffsetIso(payload === 'TOMORROW' ? 1 : 0)
     const serviceRequest = await getOrCreateServiceRequest(psid, '')
     const existingFields = (serviceRequest?.collected_fields_json ?? {}) as Record<string, unknown>
     const mergedFields = { ...existingFields, date: isoDate, date_confirmed: false }
@@ -1100,7 +1099,7 @@ async function handleFreeText(
   if (!intent) {
     const reply = await chat(
       [...history, { role: 'user', content: text }],
-      MESSENGER_SYSTEM_PROMPT
+      buildMessengerSystemPrompt()
     )
     return { text: reply }
   }
@@ -1113,7 +1112,7 @@ async function handleFreeText(
         (intent?.service_type ?? '').toLowerCase().includes('repair')
       ) {
         return {
-          text: 'Deep Cleaning / Renovation / Home Repair ဝန်ဆောင်မှုအတွက် Survey ဆင်းကြည့်ပြီးမှ quotation ပေးပါမယ်ရှင်။\nSurvey fee 30,000 ks ဖြစ်ပါတယ်။\nSurvey ချိန်းချင်ရင် ပြောပြပေးပါရှင်',
+          text: 'Deep Cleaning / Renovation / Home Repair ဝန်ဆောင်မှုအတွက် Survey ဆင်းကြည့်ပြီးမှ quotation ပေးပါမယ်ရှင်။\nSurvey fee 35,000 ks ဖြစ်ပါတယ်။\nSurvey ချိန်းချင်ရင် ပြောပြပေးပါရှင်',
         }
       }
       return handleBookingIntent(psid, intent, history)
@@ -1141,7 +1140,7 @@ async function handleFreeText(
       }
       const reply = await chat(
         [...history, { role: 'user', content: text }],
-        MESSENGER_SYSTEM_PROMPT
+      buildMessengerSystemPrompt()
       )
       return { text: reply }
     }
@@ -1266,11 +1265,11 @@ async function handleBookingIntent(
   // Date confirm
   if (effectiveDate && !isDateConfirmed) {
     const formattedDate = formatDateLabel(effectiveDate)
-    const isSameDay = effectiveDate === new Date().toISOString().split('T')[0]
+    const isSameDay = effectiveDate === getYangonTodayIso()
     const is8hr = is8hrService
     const dateCtx = await getDateContext(effectiveDate)
     let suffix = ''
-    if (isSameDay) suffix += '\n(Urgent fee 10,000 ks ပါမယ်နော်)'
+    if (isSameDay) suffix += '\n(Urgent fee 15,000 ks ပါမယ်နော်)'
     if (is8hr && (dateCtx?.isWeekend || dateCtx?.isHoliday)) suffix += '\n(Weekend rate 135,000 ks)'
 
     if (serviceRequest?.id) {
@@ -1383,22 +1382,24 @@ async function handleBookingIntent(
     name: customerName, service: service.name, teamSize, date: dateLabel,
     shift: shiftLabel, township, busStop: String(effectiveBusStop ?? ''),
     address: String(effectiveAddress ?? ''), servicePrice: priceBreakdown.basePrice,
-    total: priceBreakdown.totalPrice, packageLabel, showPaymentInfo,
+    urgentFee: priceBreakdown.urgentFee, holidayFee: priceBreakdown.holidayFee,
+    addonsTotal: priceBreakdown.addonsTotal, total: priceBreakdown.totalPrice,
+    packageLabel, showPaymentInfo,
   })
 
   let quickReplies: QuickReply[] = []
   const addonButtons = teamSize >= 2
     ? [
-        { content_type: 'text' as const, title: '2 စုံ Pro-Kit 60,000', payload: 'ADDON_PRO_2' },
-        { content_type: 'text' as const, title: '1 စုံ Pro-Kit 30,000', payload: 'ADDON_PRO_1' },
-        { content_type: 'text' as const, title: '2 စုံ Tools 24,000', payload: 'ADDON_TOOLS_2' },
-        { content_type: 'text' as const, title: '1 စုံ Tools 12,000', payload: 'ADDON_TOOLS_1' },
+        { content_type: 'text' as const, title: '2 စုံ Pro-Kit 70,000', payload: 'ADDON_PRO_2' },
+        { content_type: 'text' as const, title: '1 စုံ Pro-Kit 35,000', payload: 'ADDON_PRO_1' },
+        { content_type: 'text' as const, title: '2 စုံ Tools 30,000', payload: 'ADDON_TOOLS_2' },
+        { content_type: 'text' as const, title: '1 စုံ Tools 15,000', payload: 'ADDON_TOOLS_1' },
         { content_type: 'text' as const, title: 'မလိုပါ', payload: 'ADDON_NONE' },
       ]
     : [
-        { content_type: 'text' as const, title: 'Tools 12,000', payload: 'ADDON_TOOLS' },
-        { content_type: 'text' as const, title: 'Chemicals 21,000', payload: 'ADDON_CHEM' },
-        { content_type: 'text' as const, title: 'Pro-Kit 30,000', payload: 'ADDON_PRO' },
+        { content_type: 'text' as const, title: 'Tools 15,000', payload: 'ADDON_TOOLS' },
+        { content_type: 'text' as const, title: 'Chemicals 25,000', payload: 'ADDON_CHEM' },
+        { content_type: 'text' as const, title: 'Pro-Kit 35,000', payload: 'ADDON_PRO' },
         { content_type: 'text' as const, title: 'မလိုပါ', payload: 'ADDON_NONE' },
       ]
   const actionButtons: QuickReply[] = [
@@ -1463,7 +1464,7 @@ async function handleInquiryIntent(): Promise<ReplyResult> {
 // ── Cancellation ──────────────────────────────────────────────────────────────
 
 async function handleCancellationIntent(psid: string, history: ChatMessage[]): Promise<ReplyResult> {
-  const reply = await chat([...history, { role: 'user', content: `ဖျက်ချင်ပါတယ်` }], MESSENGER_SYSTEM_PROMPT)
+  const reply = await chat([...history, { role: 'user', content: `ဖျက်ချင်ပါတယ်` }], buildMessengerSystemPrompt())
   return { text: reply }
 }
 

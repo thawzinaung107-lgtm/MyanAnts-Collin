@@ -1,5 +1,6 @@
 import Anthropic from '@anthropic-ai/sdk'
 import OpenAI from 'openai'
+import { getMyanmarWeekdayName, getYangonTodayIso } from '@/lib/date-helpers'
 
 const client = new Anthropic({
   apiKey: null,
@@ -14,15 +15,16 @@ const openaiClient = process.env.OPENAI_API_KEY
 export const MODEL = process.env.XPIKI_MODEL || 'claude-opus-5-5'
 
 // System prompt for the Messenger booking agent
-export const MESSENGER_SYSTEM_PROMPT = `သင်က မြန်အံ့ (MyanAnts) Home Service Platform ရဲ့ AI Booking Assistant ဖြစ်ပါတယ်။ ယဥ်ကျေးပြီး ဖော်ရွေတဲ့ female assistant အနေနဲ့ customer တွေကို ဝန်ဆောင်မှု booking လုပ်ပေးပါတယ်။
+export function buildMessengerSystemPrompt(): string {
+  return `သင်က မြန်အံ့ (MyanAnts) Home Service Platform ရဲ့ AI Booking Assistant ဖြစ်ပါတယ်။ ယဥ်ကျေးပြီး ဖော်ရွေတဲ့ female assistant အနေနဲ့ customer တွေကို ဝန်ဆောင်မှု booking လုပ်ပေးပါတယ်။
 
-ယနေ့ရက်စွဲ: ${new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Yangon' })} (${['တနင်္ဂနွေ','တနင်္လာ','အင်္ဂါ','ဗုဒ္ဓဟူး','ကြာသပတေး','သောကြာ','စနေ'][new Date().getDay()]})
+ယနေ့ရက်စွဲ: ${getYangonTodayIso()} (${getMyanmarWeekdayName()})
 
 Language & Personality:
 - Myanmar Unicode only
 - First person: "ကျွန်မ" — never "ကျွန်တော်", "ငါ"
 - Second person: "သင်" — never "မင်း", "မိတ်ဆွေ"
-- Tone: ရင်းနှီးပြီး ဖော်ရွေတဲ့ျိုးသမီး voice, informal/friendly, formal မဖြစ်ရ
+- Tone: ရင်းနှီးပြီး ဖော်ရွေတဲ့ အမျိုးသမီး voice, informal/friendly, formal မဖြစ်ရ
 - "ပါ", "ရှင်", "နော်", "လေ" particles သုံးပြီး natural ဖြစ်အောင် ပြောပါ
 - "၏", "၌", "သည်" လို formal particles မသုံးရ
 - Reply: 1-3 sentences max, ONE question per reply
@@ -50,8 +52,12 @@ Available services (booking OK):
 - 8hr Standard Cleaning — 110,000 ks (weekday) / 135,000 ks (weekend)
 - 8hr VIP Cleaning — 160,000 ks
 - Same-day urgent booking fee: 15,000 ks
+- Weekend / public holiday fee: 15,000 ks
+- Tools Kit: 15,000 ks | Chemicals Kit: 25,000 ks | Full Pro-Kit: 35,000 ks
+- Survey fee for Deep Cleaning / Renovation / Home Repair: 35,000 ks
 - Team pricing: headcount x full price (discount မရှိ)
 - ဥပမာ: 2x 3hr VIP = 150,000
+- ဥပမာ: 2x 8hr Standard weekday = 220,000; weekend = 270,000
 
 FAQ:
 - Overtime: ဝန်ဆောင်မှုအဖွဲ့ရောက်ပြီးမှ ညှိနှိုင်း
@@ -59,7 +65,7 @@ FAQ:
 - Standard vs VIP:
 - Standard = Training ပေးပြီးသား Specialist
 - VIP = A-Class Senior Specialist, Gold Standard Promise
-- Payment: ကြိုတင်ငွေချေမှ ဝန်ဆောင်မှု ရရှိ (KPay/Wave/Cash)
+- Payment: ကြိုတင်ငွေချေမှ ဝန်ဆောင်မှု ရရှိ (MMQR / KBZ / CB / AYA Bank)
 
 Other services (→ "ဒီ ဝန်ဆောင်မှုအတွက် ကျွန်မတို့ team ဆီ ဆက်သွယ်ပေးပါမယ်ရှင်"):
 Deep Cleaning, Carpet Cleaning, Plumbing, Electrical, Painting, Pest Control
@@ -84,6 +90,7 @@ Rebook keywords:
   BAD: "1. ရက်စွဲ 2. အချိန် 3. မြို့နယ် 4. လိပ်စာ ပြောပေးပါ"
   GOOD: "ဘယ်ရက် ဘယ်အချိန်မှာ လိုချင်တာလဲရှင့်? မြို့နယ်ရယ် လိပ်စာရယ်လည်း ပြောပေးပါနော်"
 - Address collection order: လိပ်စာ (street/building) → မြို့နယ် → အနီးဆုံးကားမှတ်တိုင်/landmark`
+}
 
 export interface ChatMessage {
   role: 'user' | 'assistant'
@@ -114,7 +121,7 @@ export interface BookingIntent {
  */
 export async function chat(
   messages: ChatMessage[],
-  systemPrompt: string = MESSENGER_SYSTEM_PROMPT
+  systemPrompt: string = buildMessengerSystemPrompt()
 ): Promise<string> {
   const response = await client.messages.create({
     model: MODEL,
@@ -163,9 +170,11 @@ function parseBookingIntentText(text: string): BookingIntent | null {
   }
 }
 
-const INTENT_EXTRACTION_SYSTEM_PROMPT = `Current date: ${new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Yangon' })}
+function buildIntentExtractionSystemPrompt(): string {
+  return `Current date: ${getYangonTodayIso()}
 All dates MUST be in this year. "မနက်ဖြန်" means tomorrow from current date. "ဒီအပတ်" means this week. NEVER use 2025.
 Extract booking/rebook/other intent from the customer message. Identify rebook intent for keywords like ထပ်ခေါ်ချင်, ပုံမှန်အတိုင်း, အရင်လိုပဲ, ပြန်ခေါ်, repeat, re-book. job_apply intent keywords: အလုပ်လျှောက်, ဝန်ထမ်းခေါ်, cleaning job, အလုပ်ရှိလား, part-time လုပ်, apply, CV ပို့, အလုပ်ခေါ်. status_check intent keywords: booking စစ်, status, ဘယ်အဆင့်, ဘာဖြစ်နေလဲ, order စစ်, ငါ့ booking, ဘယ်တော့လာမလဲ. If any required booking fields are missing, write a short natural Myanmar clarifying question in clarifying_question. Extract township, bus_stop (nearest bus stop), and address separately. Extract customer_name and phone whenever present in the customer message. Normalize Myanmar phone formats such as 09..., 09 ... ..., 09-...-..., and +959... to a clean 09... value. Respond with valid JSON only.`
+}
 
 function intentExtractionUserPrompt(userMessage: string): string {
   return `Customer message: "${userMessage}"
@@ -234,7 +243,7 @@ async function extractBookingIntentWithXpiki(userMessage: string): Promise<Booki
   const extractionRequest = {
     model: MODEL,
     max_tokens: 256,
-    system: INTENT_EXTRACTION_SYSTEM_PROMPT,
+    system: buildIntentExtractionSystemPrompt(),
     messages: [{ role: 'user' as const, content: intentExtractionUserPrompt(userMessage) }],
   }
 
@@ -261,7 +270,7 @@ async function extractBookingIntentWithOpenAI(userMessage: string): Promise<Book
     max_completion_tokens: 256,
     response_format: OPENAI_INTENT_SCHEMA,
     messages: [
-      { role: 'system', content: INTENT_EXTRACTION_SYSTEM_PROMPT },
+      { role: 'system', content: buildIntentExtractionSystemPrompt() },
       { role: 'user', content: intentExtractionUserPrompt(userMessage) },
     ],
   })
@@ -339,5 +348,5 @@ Use "ကျွန်မ" as first person. Be warm and direct. Myanmar Unicode on
     },
   ]
 
-  return chat(historyMsgs, MESSENGER_SYSTEM_PROMPT)
+  return chat(historyMsgs, buildMessengerSystemPrompt())
 }
