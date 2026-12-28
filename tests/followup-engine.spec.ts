@@ -4,6 +4,10 @@ import {
   DEFAULT_FOLLOWUP_SETTINGS as defaults,
   evaluateDormantCustomer,
   evaluatePostServiceFollowup,
+  formatFollowupDate,
+  formatFollowupShiftMm,
+  POST_SERVICE_TEMPLATE_VARS,
+  DORMANT_TEMPLATE_VARS,
   isWithinQuietHours,
   renderFollowupTemplate,
   validateFollowupSettings,
@@ -74,6 +78,16 @@ test.describe('follow-up engine', () => {
     expect(renderFollowupTemplate(template, { customer_name: 'မမ', review_url: 'https://example.com' })).toBe('မင်္ဂလာပါ မမ ရှင်\nhttps://example.com ကျေးဇူးပါ')
     expect(renderFollowupTemplate(template, { customer_name: 'မမ', review_url: null })).toBe('မင်္ဂလာပါ မမ ရှင်\nကျေးဇူးပါ')
     expect(renderFollowupTemplate('ရက် {{days_since_last}} {{missing}}', { days_since_last: 0 })).toBe('ရက် 0')
+  })
+
+  test('formats and renders rich follow-up variables', () => {
+    expect(formatFollowupDate('2026-12-28')).toBe('28 Dec 2026')
+    for (const date of [null, undefined, '2026-02-29', '2026-13-01']) expect(formatFollowupDate(date)).toBe('')
+    expect(['morning', 'afternoon', 'noon', 'full_day', 'unknown'].map(formatFollowupShiftMm)).toEqual(['မနက်ပိုင်း', 'နေ့လယ်ပိုင်း', 'နေ့လယ်ပိုင်း', 'တစ်နေ့လုံး', ''])
+    expect(POST_SERVICE_TEMPLATE_VARS).toEqual(['customer_name', 'service_type', 'service_name', 'service_date', 'booking_number', 'shift', 'review_url'])
+    expect(DORMANT_TEMPLATE_VARS).toEqual(['customer_name', 'last_service_type', 'last_service_name', 'last_service_date', 'days_since_last'])
+    expect(renderFollowupTemplate('{{service_type}} | {{service_date}} | {{booking_number}} | {{shift}}', { service_type: 'Cleaning', service_date: formatFollowupDate('2026-12-28'), booking_number: 'MA-1', shift: formatFollowupShiftMm('morning') })).toBe('Cleaning | 28 Dec 2026 | MA-1 | မနက်ပိုင်း')
+    expect(renderFollowupTemplate('{{last_service_type}} | {{last_service_date}}', { last_service_type: 'Cleaning', last_service_date: formatFollowupDate('2026-11-28') })).toBe('Cleaning | 28 Nov 2026')
   })
 
   test('validates settings defaults, bounds, integers and non-empty templates', () => {

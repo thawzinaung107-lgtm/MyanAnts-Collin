@@ -40,18 +40,20 @@ export const DEFAULT_FOLLOWUP_SETTINGS: FollowupSettings = {
   id: 'default',
   post_service_enabled: true,
   post_service_delay_hours: 2,
-  post_service_template: 'မင်္ဂလာပါ {{customer_name}} ရှင် 🌸 MyanAnts {{service_name}} ဝန်ဆောင်မှု အဆင်ပြေရဲ့လားရှင်? အကြံပြုချက်လေးရှိရင် ပြောပြပေးလို့ရပါတယ်နော်။ {{review_url}}',
+  post_service_template: 'မင်္ဂလာပါ {{customer_name}} ရှင် 🌸 မြန်အံ့ {{service_type}} ကို {{service_date}} က အသုံးပြုတဲ့အတွက် ကျေးဇူးတင်ပါတယ်ရှင်။ ဝန်ဆောင်မှု အဆင်ပြေရဲ့လားရှင်? အကြံပြုချက်လေးရှိရင် ပြောပြပေးလို့ရပါတယ်နော်။ {{review_url}}',
   dormant_enabled: true,
   dormant_inactivity_days: 30,
   dormant_frequency_days: 30,
   dormant_max_attempts: 3,
   dormant_daily_cap: 30,
-  dormant_template: 'မင်္ဂလာပါ {{customer_name}} ရှင် 🌸 MyanAnts ဝန်ဆောင်မှု မသုံးဖြစ်တာ {{days_since_last}} ရက်လောက်ရှိပြီမို့ သတိတရ နှုတ်ဆက်လိုက်တာပါရှင်။ အိမ်သန့်ရှင်းရေး ထပ်လိုအပ်ရင် အချိန်မရွေး booking တင်လို့ရပါတယ်နော်။',
+  dormant_template: 'မင်္ဂလာပါ {{customer_name}} ရှင် 🌸 မြန်အံ့ {{last_service_type}} ကို {{last_service_date}} က အသုံးပြုခဲ့တာ {{days_since_last}} ရက်လောက်ရှိပြီမို့ သတိတရ နှုတ်ဆက်လိုက်တာပါရှင်။ အိမ်သန့်ရှင်းရေး ထပ်လိုအပ်ရင် အချိန်မရွေး booking တင်လို့ရပါတယ်နော်။',
   quiet_hours_start: 21,
   quiet_hours_end: 8,
 }
 
 export const DORMANT_FREQUENCY_PRESETS = [7, 14, 30, 60, 90] as const
+export const POST_SERVICE_TEMPLATE_VARS = ['customer_name', 'service_type', 'service_name', 'service_date', 'booking_number', 'shift', 'review_url'] as const
+export const DORMANT_TEMPLATE_VARS = ['customer_name', 'last_service_type', 'last_service_name', 'last_service_date', 'days_since_last'] as const
 
 const DAY_MS = 24 * 60 * 60 * 1000
 const YANGON_OFFSET_MS = (6 * 60 + 30) * 60 * 1000
@@ -61,6 +63,15 @@ function calendarDateMs(value: string | null): number | null {
   if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null
   const parsed = Date.parse(`${value}T00:00:00.000Z`)
   return Number.isFinite(parsed) && new Date(parsed).toISOString().slice(0, 10) === value ? parsed : null
+}
+
+export function formatFollowupDate(isoDate?: string | null): string {
+  const date = calendarDateMs(isoDate ?? null)
+  return date === null ? '' : new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' }).format(new Date(date))
+}
+
+export function formatFollowupShiftMm(shift?: string | null): string {
+  return shift === 'morning' ? 'မနက်ပိုင်း' : shift === 'afternoon' || shift === 'noon' ? 'နေ့လယ်ပိုင်း' : shift === 'full_day' ? 'တစ်နေ့လုံး' : ''
 }
 
 function yangonCalendarDay(time: number): number {

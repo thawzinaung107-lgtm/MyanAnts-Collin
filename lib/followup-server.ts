@@ -1,7 +1,7 @@
 // Server-only: database access and outbound messaging are kept out of the pure engine.
 import {
   DEFAULT_FOLLOWUP_SETTINGS, evaluateDormantCustomer, evaluatePostServiceFollowup,
-  isWithinQuietHours, renderFollowupTemplate, validateFollowupSettings,
+  formatFollowupDate, formatFollowupShiftMm, isWithinQuietHours, renderFollowupTemplate, validateFollowupSettings,
   type FollowupChannel, type FollowupSettings, type FollowupStatus, type FollowupType,
 } from '@/lib/followup-engine'
 import { buildMessengerStarQuickReplies, buildTelegramStarKeyboard } from '@/lib/feedback-quick-rate'
@@ -10,7 +10,7 @@ import type { QuickReply } from '@/lib/messenger'
 
 type Customer = { id: string; name: string | null; phone: string | null; telegram_chat_id: string | null; messenger_psid: string | null; marketing_opt_out: boolean }
 type Service = { name: string | null; duration_hours: number | null }
-export type FollowupBooking = { id: string; customer_id: string; service_date: string; shift: string; status: string; feedback_link_token: string | null; customers: Customer | null; services: Service | null }
+export type FollowupBooking = { id: string; booking_number: string | null; customer_id: string; service_date: string; shift: string; status: string; feedback_link_token: string | null; customers: Customer | null; services: Service | null }
 export type FollowupRequest = { booking_id: string; reply_channel: string | null; reply_channel_user_id: string | null; reply_window_expires_at: string | null }
 export type FollowupLog = { customer_id: string; booking_id: string | null; followup_type: FollowupType; channel_used: FollowupChannel; status: FollowupStatus; attempt_number: number; message_preview: string; error_message: string | null; sent_at: string }
 export type FollowupTask = { type: string; booking_id: string | null; customer_id: string; customer_phone: string | null; content: string; reason: string; status: 'pending' }
@@ -81,7 +81,7 @@ async function defaultDeps(): Promise<FollowupRunnerDeps> {
   return {
     getSettings: getFollowupSettings,
     async getPostServiceBookings(from, today) {
-      return pages<FollowupBooking>((start, end) => client.from('bookings').select('id,customer_id,service_date,shift,status,feedback_link_token,customers(id,name,phone,telegram_chat_id,messenger_psid,marketing_opt_out),services(name,duration_hours)').gte('service_date', from).lte('service_date', today).in('status', ['confirmed', 'assigned', 'in_progress', 'completed']).order('id').range(start, end))
+      return pages<FollowupBooking>((start, end) => client.from('bookings').select('id,booking_number,customer_id,service_date,shift,status,feedback_link_token,customers(id,name,phone,telegram_chat_id,messenger_psid,marketing_opt_out),services(name,duration_hours)').gte('service_date', from).lte('service_date', today).in('status', ['confirmed', 'assigned', 'in_progress', 'completed']).order('id').range(start, end))
     },
     async getPostServiceHistory(ids) {
       const sentBookingIds: string[] = []
@@ -179,7 +179,7 @@ export async function runFollowupCycle(options: { dryRun?: boolean; now?: Date; 
       result.postService.dueCount++
       const request = history.requests.find(row => row?.booking_id === booking.id && row?.reply_channel === 'messenger' && row?.reply_channel_user_id && row?.reply_window_expires_at && Date.parse(row.reply_window_expires_at) > now.getTime())
       const reviewUrl = booking?.feedback_link_token ? `${deps.appUrl.replace(/\/$/, '')}/r/${encodeURIComponent(booking.feedback_link_token)}` : ''
-      const message = renderFollowupTemplate(settings.post_service_template, { customer_name: customer?.name, service_name: booking?.services?.name, review_url: reviewUrl })
+      const message = renderFollowupTemplate(settings.post_service_template, { customer_name: customer?.name, service_type: booking?.services?.name, service_name: booking?.services?.name, service_date: formatFollowupDate(booking?.service_date), booking_number: booking?.booking_number, shift: formatFollowupShiftMm(booking?.shift), review_url: reviewUrl })
       result.postService.items.push(await dispatch(customer, booking.id, 'post_service', message, 1, request?.reply_channel_user_id ?? null, 'Messenger reply window unavailable'))
     }
   }
@@ -192,7 +192,7 @@ export async function runFollowupCycle(options: { dryRun?: boolean; now?: Date; 
       if (!decision.due) continue
       result.dormant.dueCount++
       if (remaining <= 0) { result.dormant.cappedCount++; continue }
-      const message = renderFollowupTemplate(settings.dormant_template, { customer_name: record.customer?.name, days_since_last: decision.daysSinceLast, last_service_name: record.lastServiceName })
+      const message = renderFollowupTemplate(settings.dormant_template, { customer_name: record.customer?.name, days_since_last: decision.daysSinceLast, last_service_type: record.lastServiceName, last_service_name: record.lastServiceName, last_service_date: formatFollowupDate(record.lastServiceDate) })
       const item = await dispatch(record.customer, null, 'dormant', message, decision.nextAttemptNumber, null, `Dormant ${decision.daysSinceLast}d — cold follow-up`)
       result.dormant.items.push(item)
       if (item.status !== 'failed') remaining--

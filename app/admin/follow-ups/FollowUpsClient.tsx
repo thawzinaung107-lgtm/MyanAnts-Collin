@@ -1,8 +1,8 @@
 'use client'
 
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
-import { DEFAULT_FOLLOWUP_SETTINGS, DORMANT_FREQUENCY_PRESETS, renderFollowupTemplate, validateFollowupSettings, type FollowupSettings } from '@/lib/followup-engine'
+import { DEFAULT_FOLLOWUP_SETTINGS, DORMANT_FREQUENCY_PRESETS, POST_SERVICE_TEMPLATE_VARS, DORMANT_TEMPLATE_VARS, renderFollowupTemplate, validateFollowupSettings, type FollowupSettings } from '@/lib/followup-engine'
 import { previewDueFollowupsAction, runDueFollowupsAction, saveFollowupSettingsAction } from './actions'
 
 type Log = { id: string; sent_at: string; followup_type: string; channel_used: string; status: string; attempt_number: number; message_preview: string | null; customers: { name: string | null; phone: string | null } | null; bookings: { booking_number: string | null } | null }
@@ -21,8 +21,22 @@ export default function FollowUpsClient({ initialSettings, tableReady, logs }: {
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
   const [preview, setPreview] = useState<Preview | null>(null)
+  const postTemplateRef = useRef<HTMLTextAreaElement>(null)
+  const dormantTemplateRef = useRef<HTMLTextAreaElement>(null)
 
   function update<K extends keyof FollowupSettings>(key: K, value: FollowupSettings[K]) { setSettings(prev => ({ ...prev, [key]: value })); setNotice(''); setError('') }
+  function insertVariable(key: 'post_service_template' | 'dormant_template', name: string) {
+    const textarea = key === 'post_service_template' ? postTemplateRef.current : dormantTemplateRef.current
+    const value = settings[key]
+    const start = textarea?.selectionStart ?? value.length
+    const end = textarea?.selectionEnd ?? value.length
+    const token = `{{${name}}}`
+    update(key, value.slice(0, start) + token + value.slice(end))
+    requestAnimationFrame(() => { textarea?.focus(); textarea?.setSelectionRange(start + token.length, start + token.length) })
+  }
+  function variableChips(key: 'post_service_template' | 'dormant_template', vars: readonly string[]) {
+    return <div className="flex flex-wrap gap-2" aria-label="Template variables">{vars.map(name => <button type="button" key={name} onClick={() => insertVariable(key, name)} className="rounded-full border border-green-300 bg-green-50 px-3 py-1 text-xs text-green-800 hover:bg-green-100">{`{{${name}}}`}</button>)}</div>
+  }
   function numeric(key: keyof FollowupSettings, label: string, min: number, max: number, step = 1) {
     return <label className="block text-sm text-zinc-700 space-y-1"><span>{label}</span><input aria-label={label} type="number" min={min} max={max} step={step} value={Number.isNaN(settings[key]) ? '' : String(settings[key])} onChange={event => update(key, event.target.value === '' ? NaN : Number(event.target.value))} className={inputClass} /></label>
   }
@@ -55,18 +69,18 @@ export default function FollowUpsClient({ initialSettings, tableReady, logs }: {
       <section className={card}>
         <div className="flex justify-between items-center"><h2 className="font-semibold text-zinc-800">Post-Service Follow-Up</h2><label className="flex gap-2 text-sm"><input type="checkbox" checked={settings.post_service_enabled} onChange={e => update('post_service_enabled', e.target.checked)} /> {settings.post_service_enabled ? 'ON' : 'OFF'}</label></div>
         {numeric('post_service_delay_hours', 'Delay after service ends (hours)', 0, 168, 0.01)}
-        <label className="block text-sm text-zinc-700">Message template<textarea rows={4} value={settings.post_service_template} onChange={e => update('post_service_template', e.target.value)} className={`${inputClass} mt-1`} /></label>
-        <p className="text-xs text-zinc-500">{'{{customer_name}} · {{service_name}} · {{review_url}}'}</p>
-        <div className="rounded-lg bg-green-50 p-4 text-sm text-zinc-700 whitespace-pre-wrap"><p className="text-xs font-semibold text-green-800 mb-2">Live preview</p>{renderFollowupTemplate(settings.post_service_template, { customer_name: 'မမ', service_name: 'Cleaning', review_url: 'https://example.com/r/example' })}</div>
+        <label className="block text-sm text-zinc-700">Message template<textarea ref={postTemplateRef} rows={4} value={settings.post_service_template} onChange={e => update('post_service_template', e.target.value)} className={`${inputClass} mt-1`} /></label>
+        {variableChips('post_service_template', POST_SERVICE_TEMPLATE_VARS.filter(name => name !== 'service_name'))}
+        <div className="rounded-lg bg-green-50 p-4 text-sm text-zinc-700 whitespace-pre-wrap"><p className="text-xs font-semibold text-green-800 mb-2">Live preview</p>{renderFollowupTemplate(settings.post_service_template, { customer_name: 'မမ', service_type: '3hr Standard Cleaning', service_name: '3hr Standard Cleaning', service_date: '28 Dec 2026', booking_number: 'MA-20261228-001', shift: 'မနက်ပိုင်း', review_url: 'https://example.com/r/example' })}</div>
       </section>
       <section className={card}>
         <div className="flex justify-between items-center"><h2 className="font-semibold text-zinc-800">Old Customer Cold Follow-Up</h2><label className="flex gap-2 text-sm"><input type="checkbox" checked={settings.dormant_enabled} onChange={e => update('dormant_enabled', e.target.checked)} /> {settings.dormant_enabled ? 'ON' : 'OFF'}</label></div>
         <div className="grid sm:grid-cols-2 gap-4">{numeric('dormant_inactivity_days', 'Days without booking (inactivity threshold)', 1, 365)}{numeric('dormant_frequency_days', 'Frequency (days)', 1, 365)}</div>
         <div className="flex flex-wrap gap-2">{DORMANT_FREQUENCY_PRESETS.map(value => <button type="button" key={value} onClick={() => update('dormant_frequency_days', value)} className={`rounded-full border px-3 py-1 text-xs ${settings.dormant_frequency_days === value ? 'bg-green-100 border-green-500 text-green-800' : 'border-zinc-300 text-zinc-600'}`}>{value} ရက်</button>)}</div>
         <div className="grid sm:grid-cols-2 gap-4">{numeric('dormant_max_attempts', 'Max consecutive attempts', 1, 20)}{numeric('dormant_daily_cap', 'Daily cap', 1, 500)}</div>
-        <label className="block text-sm text-zinc-700">Message template<textarea rows={4} value={settings.dormant_template} onChange={e => update('dormant_template', e.target.value)} className={`${inputClass} mt-1`} /></label>
-        <p className="text-xs text-zinc-500">{'{{customer_name}} · {{days_since_last}} · {{last_service_name}}'}</p>
-        <div className="rounded-lg bg-green-50 p-4 text-sm text-zinc-700 whitespace-pre-wrap"><p className="text-xs font-semibold text-green-800 mb-2">Live preview</p>{renderFollowupTemplate(settings.dormant_template, { customer_name: 'မမ', days_since_last: 30, last_service_name: 'Cleaning' })}</div>
+        <label className="block text-sm text-zinc-700">Message template<textarea ref={dormantTemplateRef} rows={4} value={settings.dormant_template} onChange={e => update('dormant_template', e.target.value)} className={`${inputClass} mt-1`} /></label>
+        {variableChips('dormant_template', DORMANT_TEMPLATE_VARS.filter(name => name !== 'last_service_name'))}
+        <div className="rounded-lg bg-green-50 p-4 text-sm text-zinc-700 whitespace-pre-wrap"><p className="text-xs font-semibold text-green-800 mb-2">Live preview</p>{renderFollowupTemplate(settings.dormant_template, { customer_name: 'မမ', days_since_last: settings.dormant_inactivity_days, last_service_type: '3hr Standard Cleaning', last_service_name: '3hr Standard Cleaning', last_service_date: '28 Nov 2026' })}</div>
       </section>
       <section className={card}><h2 className="font-semibold text-zinc-800">Quiet Hours · Asia/Yangon</h2><div className="grid sm:grid-cols-2 gap-4">{numeric('quiet_hours_start', 'Quiet Start Hour', 0, 23)}{numeric('quiet_hours_end', 'Quiet End Hour', 0, 23)}</div><p className="text-xs text-zinc-500">Start နှင့် end တူညီပါက quiet hours ပိတ်ထားပါမည်။</p></section>
       <button type="button" onClick={save} className={button}>Settings သိမ်းမည်</button>

@@ -4,7 +4,7 @@ import { runFollowupCycle, type DormantRecord, type FollowupBooking, type Follow
 
 const now = new Date('2026-12-10T03:30:00Z')
 const customer = (id: string, telegram: string | null = null) => ({ id, name: `Customer ${id}`, phone: '123', telegram_chat_id: telegram, messenger_psid: 'psid', marketing_opt_out: false })
-const booking = (id: string, telegram: string | null = null): FollowupBooking => ({ id, customer_id: id, service_date: '2026-12-01', shift: 'noon', status: 'completed', feedback_link_token: 'abc', customers: customer(id, telegram), services: { name: 'Cleaning', duration_hours: 3 } })
+const booking = (id: string, telegram: string | null = null): FollowupBooking => ({ id, booking_number: 'MA-20261201-001', customer_id: id, service_date: '2026-12-01', shift: 'noon', status: 'completed', feedback_link_token: 'abc', customers: customer(id, telegram), services: { name: 'Cleaning', duration_hours: 3 } })
 const dormant = (id: string, telegram: string | null = null): DormantRecord => ({ customer: customer(id, telegram), lastServiceDate: '2026-11-01', lastServiceName: 'Cleaning', hasActiveBooking: false, logs: [] })
 
 function fixture() {
@@ -64,6 +64,14 @@ test('sends and records Telegram messages', async () => {
   expect(result.dormant.items[0].status).toBe('sent')
   expect(markups[0]).toHaveProperty('inline_keyboard.0.0.callback_data', 'RATE:post:5')
   expect(markups[1]).toBeUndefined()
+})
+
+test('renders rich variables and legacy service name aliases in delivered follow-ups', async () => {
+  const f = fixture()
+  f.deps.getSettings = async () => ({ settings: { ...DEFAULT_FOLLOWUP_SETTINGS, post_service_template: '{{customer_name}} | {{service_type}} | {{service_name}} | {{service_date}} | {{booking_number}} | {{shift}} | {{review_url}}', dormant_template: '{{customer_name}} | {{last_service_type}} | {{last_service_name}} | {{last_service_date}} | {{days_since_last}}' }, tableReady: true })
+  await runFollowupCycle({ now, deps: f.deps })
+  expect(f.logs[0].message_preview).toBe('Customer post | Cleaning | Cleaning | 1 Dec 2026 | MA-20261201-001 | နေ့လယ်ပိုင်း | https://example.test/r/abc')
+  expect(f.logs[1].message_preview).toBe('Customer old | Cleaning | Cleaning | 1 Nov 2026 | 39')
 })
 
 test('adds quick replies to a Messenger post-service follow-up', async () => {
