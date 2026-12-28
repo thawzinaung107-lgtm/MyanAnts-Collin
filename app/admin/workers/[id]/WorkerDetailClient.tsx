@@ -4,7 +4,7 @@ import Link from 'next/link'
 import { useState } from 'react'
 import { ArrowLeft, Flame, Loader2, Pencil } from 'lucide-react'
 import { formatMMK, formatDate, tierLabel } from '@/lib/admin-formatters'
-import { resolveComplaintAction, submitComplaintAction, updateWorkerAction } from '@/app/admin/actions'
+import { resolveComplaintAction, setWorkerPinAdminAction, submitComplaintAction, updateWorkerAction } from '@/app/admin/actions'
 import ComplaintModal from '@/app/admin/components/ComplaintModal'
 import ResolveComplaintModal from '@/app/admin/components/ResolveComplaintModal'
 import { useToast } from '@/app/admin/components/ToastProvider'
@@ -205,6 +205,7 @@ export default function WorkerDetailClient({
   recentBookings,
   openComplaints,
   kpi,
+  hasPin,
 }: {
   worker: WorkerLike | null
   feedbackRows: any[]
@@ -213,12 +214,17 @@ export default function WorkerDetailClient({
   recentBookings: any[]
   openComplaints: number
   kpi: WorkerKpiReportRow | null
+  hasPin: boolean
 }) {
   const [editOpen, setEditOpen] = useState(false)
   const [showComplaintModal, setShowComplaintModal] = useState(false)
   const [resolveTargetId, setResolveTargetId] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [workerState, setWorkerState] = useState<WorkerLike | null>(worker)
+  const [pinInput, setPinInput] = useState('')
+  const [pinSaving, setPinSaving] = useState(false)
+  const [pinError, setPinError] = useState('')
+  const [pinSuccess, setPinSuccess] = useState('')
   const { showToast } = useToast()
 
   if (!workerState) {
@@ -228,6 +234,30 @@ export default function WorkerDetailClient({
   const avgRating = Number(workerState?.avg_rating ?? 0)
   const streak = Number(workerState?.streak_count ?? 0)
   const noShowCount = Number(workerState?.no_show_count ?? 0)
+
+  async function saveWorkerPin() {
+    setPinError('')
+    setPinSuccess('')
+    if (!workerState) return
+    const pin = pinInput.trim()
+    if (!/^\d{4,6}$/.test(pin)) {
+      setPinError('PIN သည် ဂဏန်း ၄ လုံးမှ ၆ လုံးအထိ ဖြစ်ရပါမည်။')
+      return
+    }
+
+    const workerId = workerState.id
+    setPinSaving(true)
+    try {
+      await setWorkerPinAdminAction(workerId, pin)
+      setPinInput('')
+      setPinSuccess('PIN သိမ်းပြီးပါပြီ')
+      showToast('Worker PIN သိမ်းပြီးပါပြီ', 'success')
+    } catch (error) {
+      setPinError(error instanceof Error ? error.message : 'PIN သိမ်း၍ မရပါ')
+    } finally {
+      setPinSaving(false)
+    }
+  }
 
   return (
     <>
@@ -297,6 +327,40 @@ export default function WorkerDetailClient({
         <div className="bg-white rounded-xl border border-zinc-200 px-4 py-3 text-sm text-zinc-700">
           <span className="font-medium text-zinc-900">Payment:</span>{' '}
           {workerState?.payment_method ?? '—'}{workerState?.payment_account ? ` — ${workerState.payment_account}` : ''}
+        </div>
+
+        <div className="rounded-xl border border-blue-200 bg-blue-50/60 p-4">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold text-zinc-900">Worker WebApp PIN</h2>
+              <p className="mt-1 text-xs text-zinc-600">{hasPin ? 'PIN သတ်မှတ်ပြီး' : 'PIN မသတ်မှတ်ရသေး'}</p>
+            </div>
+            <span className={`rounded-full border px-2.5 py-1 text-xs font-medium ${hasPin ? 'border-green-200 bg-green-50 text-green-700' : 'border-amber-200 bg-amber-50 text-amber-700'}`}>
+              {hasPin ? 'သတ်မှတ်ပြီး' : 'လိုအပ်သည်'}
+            </span>
+          </div>
+          <div className="mt-3 flex flex-col gap-2 sm:flex-row">
+            <input
+              type="password"
+              inputMode="numeric"
+              maxLength={6}
+              value={pinInput}
+              onChange={(event) => setPinInput(event.target.value.replace(/[^0-9]/g, '').slice(0, 6))}
+              placeholder="ဂဏန်း ၄–၆ လုံး"
+              aria-label="Worker WebApp PIN"
+              className="min-h-[42px] flex-1 rounded-lg border border-zinc-300 bg-white px-3 text-sm tracking-[0.25em] text-zinc-900 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-100"
+            />
+            <button
+              type="button"
+              onClick={saveWorkerPin}
+              disabled={pinSaving}
+              className="min-h-[42px] rounded-lg bg-blue-700 px-4 text-sm font-semibold text-white hover:bg-blue-800 disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              {pinSaving ? 'သိမ်းနေသည်…' : 'PIN သတ်မှတ် / ပြောင်းမည်'}
+            </button>
+          </div>
+          {pinError && <p role="alert" className="mt-2 text-xs font-medium text-red-700">{pinError}</p>}
+          {pinSuccess && <p role="status" className="mt-2 text-xs font-medium text-green-700">{pinSuccess}</p>}
         </div>
 
         {(noShowCount > 0 || openComplaints > 0) && (

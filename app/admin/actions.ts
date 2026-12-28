@@ -19,6 +19,7 @@ import {
   type PendingPayload,
 } from '@/lib/booking-engine'
 import { CANCEL_FEE } from '@/lib/package-catalog'
+import { setWorkerPin } from '@/lib/worker-auth'
 import type { BookingStatus, AssignmentStatus, Service, Addon, Customer } from '@/types/database'
 
 const VALID_STATUSES: BookingStatus[] = [
@@ -403,6 +404,13 @@ export async function updateWorkerAction(
   if (error) throw new Error(`Failed to update worker: ${error.message}`)
   revalidatePath('/admin/workers')
   revalidatePath('/admin/worker-schedule')
+}
+
+export async function setWorkerPinAdminAction(workerId: string, pin: string) {
+  await requireAdmin()
+  await setWorkerPin(workerId, pin)
+  revalidatePath(`/admin/workers/${workerId}`)
+  return { ok: true }
 }
 
 export async function deleteWorkerAction(id: string) {

@@ -4,6 +4,7 @@ import { supabaseRead } from '@/lib/supabase'
 import WorkerDetailClient from './WorkerDetailClient'
 import { getUnifiedFeedbackRecords } from '@/lib/feedback-server'
 import { getWorkersKpiReport } from '@/lib/kpi-server'
+import { hasWorkerPin } from '@/lib/worker-auth'
 
 export default async function WorkerDetailPage({ params }: { params: { id: string } }) {
   const workerId = params?.id
@@ -20,6 +21,7 @@ export default async function WorkerDetailPage({ params }: { params: { id: strin
   const unifiedFeedback = workerError ? [] : await getUnifiedFeedbackRecords(workerId)
   const kpiReport = await getWorkersKpiReport('all_time')
   const kpi = kpiReport.rows.find((row) => row.worker.id === workerId) ?? null
+  const hasPin = worker ? await hasWorkerPin(worker?.id) : false
 
   const { data: shiftRows } = await supabaseRead
     .from('worker_shifts')
@@ -60,6 +62,7 @@ export default async function WorkerDetailPage({ params }: { params: { id: strin
       recentBookings={(recentBookings as any[]) ?? []}
       openComplaints={openComplaints}
       kpi={kpi}
+      hasPin={hasPin}
     />
   )
 }
