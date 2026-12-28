@@ -11,6 +11,7 @@ export interface UnifiedFeedbackRecord {
   comment: string | null
   tags: string[]
   source: UnifiedFeedbackSource
+  channel?: string | null
   submitted_at: string
   notes?: string | null
 }
@@ -68,7 +69,7 @@ export async function getUnifiedFeedbackRecords(workerId?: string): Promise<Unif
       id: String(row?.id ?? ''), booking_id: row?.booking_id ? String(row.booking_id) : null,
       order_number: bookingById.get(String(row?.booking_id ?? ''))?.booking_number ?? null,
       worker_id: row?.worker_id ? String(row.worker_id) : null, rating: Number(row?.rating ?? 0),
-      comment: row?.comment ? String(row.comment) : null, tags: [], source: 'order_feedback',
+      comment: row?.comment ? String(row.comment) : null, tags: [], source: 'order_feedback', channel: row?.source ?? null,
       submitted_at: String(row?.submitted_at ?? ''),
     })
   }

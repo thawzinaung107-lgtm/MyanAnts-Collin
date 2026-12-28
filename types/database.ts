@@ -195,10 +195,10 @@ export interface BookingAssignment {
 export interface OrderFeedback {
   id: string
   booking_id: string
-  worker_id: string
+  worker_id: string | null
   rating: number                                  // CHECK 1-5
   comment: string | null                          // CHECK length <= 500
-  source: 'self_service' | 'ops_call'             // DEFAULT 'self_service'
+  source: 'self_service' | 'ops_call' | 'telegram' | 'messenger' // DEFAULT 'self_service'
   customer_phone: string | null
   submitted_at: string                            // timestamptz NOT NULL DEFAULT now()
   ip_address: string | null

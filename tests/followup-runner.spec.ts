@@ -54,12 +54,28 @@ test('quiet hours and unavailable settings do no work', async () => {
 
 test('sends and records Telegram messages', async () => {
   const f = fixture()
+  const markups: unknown[] = []
+  f.deps.sendTelegram = async (id, _message, markup) => { f.sends.push(id); markups.push(markup) }
   const result = await runFollowupCycle({ now, deps: f.deps })
   expect(f.sends).toEqual(['telegram-post', 'telegram-old'])
   expect(f.logs).toHaveLength(2)
   expect(f.logs.every(row => row.channel_used === 'telegram' && row.status === 'sent')).toBe(true)
   expect(f.logs[0].message_preview).toContain('https://example.test/r/abc')
   expect(result.dormant.items[0].status).toBe('sent')
+  expect(markups[0]).toHaveProperty('inline_keyboard.0.0.callback_data', 'RATE:post:5')
+  expect(markups[1]).toBeUndefined()
+})
+
+test('adds quick replies to a Messenger post-service follow-up', async () => {
+  const f = fixture()
+  f.bookings[0] = booking('post')
+  f.records.length = 0
+  f.deps.getPostServiceHistory = async () => ({ sentBookingIds: [], requests: [{ booking_id: 'post', reply_channel: 'messenger', reply_channel_user_id: 'psid', reply_window_expires_at: '2026-12-11T03:00:00Z' }] })
+  let replies: Parameters<FollowupRunnerDeps['sendMessenger']>[2]
+  f.deps.sendMessenger = async (_id, _message, buttons) => { replies = buttons }
+  await runFollowupCycle({ now, deps: f.deps })
+  expect(replies).toHaveLength(5)
+  expect(replies?.[0]?.payload).toBe('RATE:post:5')
 })
 
 test('queues expired post-service and messenger-only dormant follow-ups', async () => {

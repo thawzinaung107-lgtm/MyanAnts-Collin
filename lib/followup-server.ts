@@ -4,6 +4,9 @@ import {
   isWithinQuietHours, renderFollowupTemplate, validateFollowupSettings,
   type FollowupChannel, type FollowupSettings, type FollowupStatus, type FollowupType,
 } from '@/lib/followup-engine'
+import { buildMessengerStarQuickReplies, buildTelegramStarKeyboard } from '@/lib/feedback-quick-rate'
+import type { TelegramInlineKeyboardMarkup } from '@/lib/telegram'
+import type { QuickReply } from '@/lib/messenger'
 
 type Customer = { id: string; name: string | null; phone: string | null; telegram_chat_id: string | null; messenger_psid: string | null; marketing_opt_out: boolean }
 type Service = { name: string | null; duration_hours: number | null }
@@ -19,8 +22,8 @@ export type FollowupRunnerDeps = {
   getPostServiceHistory: (ids: string[]) => Promise<{ sentBookingIds: string[]; requests: FollowupRequest[] }>
   getDormantRecords: (today: string) => Promise<DormantRecord[]>
   countDormantToday: (start: string, end: string) => Promise<number>
-  sendTelegram: (recipient: string, message: string) => Promise<void>
-  sendMessenger: (recipient: string, message: string) => Promise<void>
+  sendTelegram: (recipient: string, message: string, markup?: TelegramInlineKeyboardMarkup) => Promise<void>
+  sendMessenger: (recipient: string, message: string, quickReplies?: QuickReply[]) => Promise<void>
   messengerAvailable: boolean
   appUrl: string
   createTask: (task: FollowupTask) => Promise<void>
@@ -117,8 +120,8 @@ async function defaultDeps(): Promise<FollowupRunnerDeps> {
       return Array.from(records.values())
     },
     sendTelegram: sendMessage,
-    async sendMessenger(recipient, message) {
-      const response = await fetch('https://graph.facebook.com/v19.0/me/messages', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${process.env.PAGE_ACCESS_TOKEN}` }, body: JSON.stringify({ messaging_type: 'RESPONSE', recipient: { id: recipient }, message: { text: message } }) })
+    async sendMessenger(recipient, message, quickReplies) {
+      const response = await fetch('https://graph.facebook.com/v19.0/me/messages', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${process.env.PAGE_ACCESS_TOKEN}` }, body: JSON.stringify({ messaging_type: 'RESPONSE', recipient: { id: recipient }, message: { text: message, ...(quickReplies ? { quick_replies: quickReplies } : {}) } }) })
       const body = await response.json().catch(() => null)
       if (!response.ok || !body || body?.error) throw new Error('Messenger send failed')
     },
@@ -151,9 +154,9 @@ export async function runFollowupCycle(options: { dryRun?: boolean; now?: Date; 
     let errorMessage: string | undefined
     if (!dryRun) {
       try {
-        if (channel === 'telegram') await deps.sendTelegram(customer.telegram_chat_id!, message)
+        if (channel === 'telegram') await deps.sendTelegram(customer.telegram_chat_id!, message, type === 'post_service' && bookingId ? buildTelegramStarKeyboard(bookingId) : undefined)
         if (channel === 'messenger') {
-          try { await deps.sendMessenger(messengerId!, message) } catch { channel = 'ops_task'; reason = 'Messenger send failed' }
+          try { await deps.sendMessenger(messengerId!, message, type === 'post_service' && bookingId ? buildMessengerStarQuickReplies(bookingId) : undefined) } catch { channel = 'ops_task'; reason = 'Messenger send failed' }
         }
         if (channel === 'ops_task') await deps.createTask({ type: type === 'post_service' ? 'post_service_followup' : 'dormant_cold_followup', booking_id: bookingId, customer_id: customer.id, customer_phone: customer?.phone ?? null, content: message, reason, status: 'pending' })
         status = channel === 'ops_task' ? 'queued_ops' : 'sent'

@@ -687,7 +687,7 @@ export default function BookingDetailPage() {
                 <p className="text-sm text-zinc-700 mt-2">{feedback.comment}</p>
               )}
               <div className="text-xs text-zinc-500 mt-3">
-                Source: {feedback.source === 'self_service' ? 'Customer survey' : 'Ops phone call'}
+                Source: {feedback.source === 'self_service' ? 'Customer survey' : feedback.source === 'ops_call' ? 'Ops phone call' : feedback.source === 'telegram' ? 'Telegram' : 'Messenger'}
                 {' · '}
                 {new Date(feedback.submitted_at).toLocaleString()}
               </div>

@@ -36,6 +36,7 @@ import {
   type TelegramFieldCallback,
 } from '@/lib/telegram-fallback'
 import { sanitizePhone, toAsciiDigits } from '@/lib/phone-utils'
+import { QUICK_RATE_PREFIX, parseQuickRatePayload, recordQuickFeedback, buildQuickRateReplyText } from '@/lib/feedback-quick-rate'
 import { supabaseAdmin } from '@/lib/supabase'
 import type { Booking } from '@/types/database'
 import type { InsertMessageLog } from '@/types/database'
@@ -855,6 +856,24 @@ export async function processTelegramUpdate(
   if (inboundLogResult.error) {
     await safeLogError(deps, inboundLogResult.error, { stage: 'log_inbound', update_id: update.update_id })
     return { status: 500, body: { status: 'error' } }
+  }
+
+  if (callback?.data?.startsWith(QUICK_RATE_PREFIX)) {
+    let reply = 'ဒီ button က မမှန်ကန်တော့ပါဘူးရှင်။'
+    try {
+      const parsed = parseQuickRatePayload(callback.data)
+      if (parsed && callback.from?.id != null && String(callback.from.id) === chatId) {
+        reply = buildQuickRateReplyText(await recordQuickFeedback({ ...parsed, channel: 'telegram', senderId: chatId }))
+      }
+    } catch (error) {
+      await safeLogError(deps, errorMessage(error), { ...context, stage: 'quick_feedback' })
+      reply = FALLBACK_REPLY
+    }
+    await answerCallback(deps, callback.id, 'ကျေးဇူးတင်ပါတယ်ရှင်', context)
+    await deps.sendReply(chatId, reply)
+    const logged = await deps.logMessage({ channel: TELEGRAM_CHANNEL, direction: 'outbound', sender_id: 'bot', recipient_id: chatId, message_text: reply, message_type: 'text', related_booking_id: null })
+    if (logged.error) await safeLogError(deps, logged.error, { ...context, stage: 'log_outbound' })
+    return { status: 200, body: { status: 'ok' } }
   }
 
   const serviceRequest =

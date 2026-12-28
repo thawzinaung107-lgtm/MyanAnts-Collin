@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import type { MessengerWebhookBody, MessengerEvent, QuickReply } from '@/lib/messenger'
 import { PAYMENT_INFO_LINES } from '@/lib/payment-info'
 import { getPaymentInfoLines } from '@/lib/payment-settings'
+import { QUICK_RATE_PREFIX, parseQuickRatePayload, recordQuickFeedback, buildQuickRateReplyText } from '@/lib/feedback-quick-rate'
 import { verifyMessengerSignature } from '@/lib/messenger-signature'
 import {
   sendText,
@@ -570,6 +571,16 @@ async function handleEvent(event: MessengerEvent): Promise<void> {
 
   if (serviceRequest?.is_bot_paused) {
     console.log(`[Messenger] Bot paused for ${psid} — skipping`)
+    return
+  }
+
+  if (quickReplyPayload?.startsWith(QUICK_RATE_PREFIX)) {
+    const parsed = parseQuickRatePayload(quickReplyPayload)
+    const reply = parsed
+      ? buildQuickRateReplyText(await recordQuickFeedback({ ...parsed, channel: 'messenger', senderId: psid }))
+      : 'ဒီ button က မမှန်ကန်တော့ပါဘူးရှင်။'
+    await sendText(psid, reply)
+    await logMessage({ channel: 'messenger', direction: 'outbound', sender_id: event.recipient.id, recipient_id: psid, message_text: reply, message_type: 'text', related_booking_id: null })
     return
   }
 

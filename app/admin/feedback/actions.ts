@@ -20,6 +20,7 @@ export interface FeedbackRow {
   shift: string | null
   branch: string | null
   source: UnifiedFeedbackSource
+  channel?: string | null
 }
 
 export async function getFeedbackList(): Promise<FeedbackRow[]> {
@@ -93,6 +94,7 @@ export async function getFeedbackList(): Promise<FeedbackRow[]> {
       shift: booking?.shift ? String(booking.shift) : null,
       branch: booking?.branch ? String(booking.branch) : null,
       source: f.source,
+      channel: f.channel ?? null,
     }
   })
 }
