@@ -4,6 +4,7 @@ import { workerLogoutAction } from './actions'
 import { getAuthenticatedWorker } from '@/lib/worker-auth'
 import { getWorkerJobs } from '@/lib/worker-jobs'
 import WorkerJobsClient from '@/app/worker/WorkerJobsClient'
+import WorkerNav from '@/app/worker/components/WorkerNav'
 
 function branchLabel(branch: string) {
   return branch === 'mandalay' ? 'Mandalay' : 'Yangon'
@@ -41,13 +42,7 @@ export default async function WorkerHomePage() {
         <WorkerJobsClient jobs={jobs} />
       </div>
 
-      <nav className="fixed inset-x-0 bottom-0 z-10 mx-auto max-w-md border-t border-zinc-200 bg-white/95 px-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] pt-2 shadow-[0_-2px_12px_rgba(0,0,0,0.06)] backdrop-blur" aria-label="Worker navigation">
-        <div className="grid grid-cols-3 gap-1 text-center text-xs font-semibold text-zinc-600">
-          <div className="min-h-[48px] rounded-lg bg-blue-50 px-1 py-3 text-blue-700">အလုပ်များ</div>
-          <div className="min-h-[48px] px-1 py-3">အချိန်ဇယား</div>
-          <div className="min-h-[48px] px-1 py-3">KPI &amp; ဝင်ငွေ</div>
-        </div>
-      </nav>
+      <WorkerNav active="jobs" />
     </div>
   )
 }

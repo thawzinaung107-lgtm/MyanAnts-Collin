@@ -46,3 +46,18 @@ export async function reportWorkerIssueAction(assignmentId: string, category: 'l
   try { await reportWorkerIssue(worker.id, assignmentId, category, note); refreshJob(assignmentId); return { ok: true } }
   catch { return { ok: false, error: 'အကြောင်းကြားမရပါ။ ပြန်စမ်းပါ။' } }
 }
+
+import { saveWorkerWeeklySchedule, type ScheduleEntry } from '@/lib/worker-schedule-self'
+
+export async function saveWorkerScheduleAction(weekStart: string, entries: ScheduleEntry[]) {
+  const worker = await getAuthenticatedWorker()
+  if (!worker) return { ok: false, error: 'Unauthorized' }
+  try {
+    await saveWorkerWeeklySchedule(worker.id, weekStart, entries)
+    revalidatePath('/worker/schedule')
+    revalidatePath('/admin/worker-schedule')
+    return { ok: true }
+  } catch {
+    return { ok: false, error: 'အချိန်ဇယား သိမ်းမရပါ။ ရက်နှင့် အချက်အလက်များကို စစ်ပြီး ပြန်စမ်းပါ။' }
+  }
+}
