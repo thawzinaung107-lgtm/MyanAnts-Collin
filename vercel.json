@@ -1,3 +1,6 @@
 {
-  "regions": ["sin1"]
+  "regions": ["sin1"],
+  "crons": [
+    { "path": "/api/cron/follow-ups", "schedule": "0 2 * * *" }
+  ]
 }
