@@ -21,6 +21,7 @@ import { formatDate, formatDateLong, formatMMK } from '@/lib/admin-formatters'
 import { expirePackageAction } from '../actions'
 import { updateCustomerAction, archiveCustomerAction } from '../../actions'
 import StatusBadge from '@/app/admin/components/StatusBadge'
+import { toggleCustomerOptOutAction } from '@/app/admin/follow-ups/actions'
 
 /** Days until expiry (negative = already expired) */
 function daysUntil(dateStr: string): number {
@@ -376,6 +377,26 @@ export default function CustomerDetailClient({ customer, packages, addresses, bo
   const [showArchiveConfirm, setShowArchiveConfirm] = useState(false)
   const [archiving, setArchiving] = useState(false)
   const [archiveError, setArchiveError] = useState('')
+  const [optOut, setOptOut] = useState(customer.marketing_opt_out ?? false)
+  const [optOutLoading, setOptOutLoading] = useState(false)
+  const [optOutError, setOptOutError] = useState('')
+
+  useEffect(() => { setOptOut(customer.marketing_opt_out ?? false) }, [customer.id, customer.marketing_opt_out])
+
+  async function toggleFollowups() {
+    const previous = optOut
+    setOptOut(!previous)
+    setOptOutLoading(true)
+    setOptOutError('')
+    try {
+      const result = await toggleCustomerOptOutAction(customer.id, !previous)
+      if (!result.ok) throw new Error(result.error)
+      router.refresh()
+    } catch (error) {
+      setOptOut(previous)
+      setOptOutError(error instanceof Error ? error.message : 'ပြောင်းလဲမှု မသိမ်းနိုင်ပါ')
+    } finally { setOptOutLoading(false) }
+  }
 
   const totalBookings = bookings.filter((b) => b.status !== 'cancelled').length
   const activePkgs = packages.filter((p) => p.status === 'active')
@@ -471,6 +492,18 @@ export default function CustomerDetailClient({ customer, packages, addresses, bo
                 </button>
               </div>
             </div>
+          </div>
+
+          <div className="mt-5 border-t border-zinc-100 pt-4 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <p className="text-sm font-medium text-zinc-800">Follow-Up Messages</p>
+              <p className="text-xs text-zinc-500 mt-1">{optOut ? 'Follow-up စာများ ပိတ်ထားသည်' : 'Follow-up စာများ ဖွင့်ထားသည်'}</p>
+              {optOutError && <p role="alert" className="text-xs text-red-600 mt-1">{optOutError}</p>}
+            </div>
+            <button type="button" role="switch" aria-label="Follow-Up Messages" aria-checked={!optOut} disabled={optOutLoading} onClick={toggleFollowups}
+              className={`rounded-full px-4 py-2 text-xs font-medium text-white disabled:opacity-50 ${optOut ? 'bg-zinc-400' : 'bg-[#29b672]'}`}>
+              {optOutLoading ? 'သိမ်းနေသည်…' : optOut ? 'OFF' : 'ON'}
+            </button>
           </div>
 
           {/* Archive Confirm */}

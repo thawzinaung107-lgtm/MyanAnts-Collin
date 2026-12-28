@@ -28,6 +28,7 @@ export type CustomerDetailData = {
   branch: string | null
   notes: string | null
   messenger_psid: string | null
+  marketing_opt_out: boolean
   created_at: string
 }
 
@@ -79,7 +80,7 @@ export default async function CustomerDetailPage({
   const [customerRes, packagesRes, addressesRes, bookingsRes] = await Promise.all([
     supabaseRead
       .from('customers')
-      .select('id, name, phone, address, township, branch, notes, messenger_psid, created_at')
+      .select('id, name, phone, address, township, branch, notes, messenger_psid, marketing_opt_out, created_at')
       .eq('id', id)
       .single(),
 
@@ -113,11 +114,19 @@ export default async function CustomerDetailPage({
       .limit(50),
   ])
 
-  if (!customerRes.data) notFound()
+  let customer = customerRes.data
+  if (customerRes.error && (customerRes.error.code === '42703' || customerRes.error.code === 'PGRST204') && customerRes.error.message.includes('marketing_opt_out')) {
+    const fallback = await supabaseRead.from('customers').select('id, name, phone, address, township, branch, notes, messenger_psid, created_at').eq('id', id).single()
+    if (fallback.error && fallback.error.code !== 'PGRST116') throw new Error(fallback.error.message)
+    customer = fallback.data ? { ...fallback.data, marketing_opt_out: false } : null
+  } else if (customerRes.error && customerRes.error.code !== 'PGRST116') {
+    throw new Error(customerRes.error.message)
+  }
+  if (!customer) notFound()
 
   return (
     <CustomerDetailClient
-      customer={customerRes.data as CustomerDetailData}
+      customer={customer as CustomerDetailData}
       packages={(packagesRes.data ?? []) as unknown as PackageDetailRow[]}
       addresses={(addressesRes.data ?? []) as unknown as CustomerAddress[]}
       bookings={(bookingsRes.data ?? []) as unknown as BookingHistoryRow[]}
