@@ -2,6 +2,8 @@ import { redirect } from 'next/navigation'
 import InstallAppBanner from './components/InstallAppBanner'
 import { workerLogoutAction } from './actions'
 import { getAuthenticatedWorker } from '@/lib/worker-auth'
+import { getWorkerJobs } from '@/lib/worker-jobs'
+import WorkerJobsClient from '@/app/worker/WorkerJobsClient'
 
 function branchLabel(branch: string) {
   return branch === 'mandalay' ? 'Mandalay' : 'Yangon'
@@ -14,6 +16,7 @@ function tierLabel(tier: string) {
 export default async function WorkerHomePage() {
   const worker = await getAuthenticatedWorker()
   if (!worker) redirect('/worker/login')
+  const jobs = await getWorkerJobs(worker.id)
 
   return (
     <div className="min-h-screen pb-24">
@@ -35,11 +38,7 @@ export default async function WorkerHomePage() {
 
       <div className="space-y-5 px-5 py-5">
         <InstallAppBanner />
-        <section className="rounded-2xl border border-zinc-200 bg-white p-5 shadow-sm">
-          <p className="text-lg font-bold text-zinc-950">Assign ကျထားသော အလုပ်များ</p>
-          <p className="mt-3 text-sm leading-6 text-zinc-600">အလုပ်စာရင်းကို Phase 2 တွင် ချိတ်ဆက်မည်။ လက်ရှိတွင် ဝင်ရောက်ထားသော အကောင့်အခြေအနေကိုသာ ပြသထားပါသည်။</p>
-          <div className="mt-5 rounded-xl bg-blue-50 px-4 py-3 text-sm font-medium text-blue-900">Phase 1 — PIN login အောင်မြင်ပါသည်</div>
-        </section>
+        <WorkerJobsClient jobs={jobs} />
       </div>
 
       <nav className="fixed inset-x-0 bottom-0 z-10 mx-auto max-w-md border-t border-zinc-200 bg-white/95 px-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] pt-2 shadow-[0_-2px_12px_rgba(0,0,0,0.06)] backdrop-blur" aria-label="Worker navigation">
