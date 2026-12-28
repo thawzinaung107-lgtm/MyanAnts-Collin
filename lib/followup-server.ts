@@ -77,6 +77,7 @@ async function pages<T>(fetchPage: (start: number, end: number) => PromiseLike<{
 async function defaultDeps(): Promise<FollowupRunnerDeps> {
   const client = await db()
   const { sendMessage } = await import('@/lib/telegram')
+  const pageToken = (process.env.MESSENGER_PAGE_ACCESS_TOKEN ?? process.env.PAGE_ACCESS_TOKEN)?.trim()
   return {
     getSettings: getFollowupSettings,
     async getPostServiceBookings(from, today) {
@@ -121,11 +122,11 @@ async function defaultDeps(): Promise<FollowupRunnerDeps> {
     },
     sendTelegram: sendMessage,
     async sendMessenger(recipient, message, quickReplies) {
-      const response = await fetch('https://graph.facebook.com/v19.0/me/messages', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${process.env.PAGE_ACCESS_TOKEN}` }, body: JSON.stringify({ messaging_type: 'RESPONSE', recipient: { id: recipient }, message: { text: message, ...(quickReplies ? { quick_replies: quickReplies } : {}) } }) })
+      const response = await fetch('https://graph.facebook.com/v19.0/me/messages', { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${pageToken}` }, body: JSON.stringify({ messaging_type: 'RESPONSE', recipient: { id: recipient }, message: { text: message, ...(quickReplies ? { quick_replies: quickReplies } : {}) } }) })
       const body = await response.json().catch(() => null)
       if (!response.ok || !body || body?.error) throw new Error('Messenger send failed')
     },
-    messengerAvailable: Boolean(process.env.PAGE_ACCESS_TOKEN?.trim()),
+    messengerAvailable: Boolean(pageToken),
     appUrl: process.env.NEXT_PUBLIC_APP_URL ?? 'https://agent.myanants.com',
     async createTask(task) { const { error } = await client.from('ops_tasks').insert(task); fail(error) },
     async writeLog(log) { const { error } = await client.from('followup_logs').insert(log); fail(error) },

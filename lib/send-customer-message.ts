@@ -56,12 +56,12 @@ export async function sendCustomerMessage(
 
   if (windowOpen) {
     channelUsed = 'messenger'
-    const token = process.env.PAGE_ACCESS_TOKEN
+    const pageToken = (process.env.MESSENGER_PAGE_ACCESS_TOKEN ?? process.env.PAGE_ACCESS_TOKEN)?.trim()
     const recipientId = String(request?.reply_channel_user_id ?? '')
 
-    if (token?.trim()) {
+    if (pageToken) {
       try {
-        const url = `${MESSENGER_SEND_URL}?access_token=${encodeURIComponent(token)}`
+        const url = `${MESSENGER_SEND_URL}?access_token=${encodeURIComponent(pageToken)}`
         const res = await fetch(url, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
