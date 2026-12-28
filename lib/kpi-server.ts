@@ -1,5 +1,6 @@
 import { getYangonMonthBounds } from '@/lib/date-helpers'
 import { requireAdmin } from '@/lib/supabase-auth'
+import { getAuthenticatedWorker } from '@/lib/worker-auth'
 import { supabaseAdmin } from '@/lib/supabase'
 import { getUnifiedFeedbackRecords } from '@/lib/feedback-server'
 import {
@@ -21,9 +22,11 @@ const settingColumns: Record<string, keyof KpiSettings> = {
   late_deduction_mmk: 'lateDeductionMmk', no_show_deduction_mmk: 'noShowDeductionMmk',
 }
 
-async function safeSelect(table: string, select: string): Promise<any[]> {
+async function safeSelect(table: string, select: string, workerId?: string): Promise<any[]> {
   try {
-    const { data, error } = await supabaseAdmin.from(table).select(select)
+    let query = supabaseAdmin.from(table).select(select)
+    if (workerId) query = query.eq(table === 'workers' ? 'id' : 'worker_id', workerId)
+    const { data, error } = await query
     if (error || !data) return []
     return data
   } catch {
@@ -31,8 +34,7 @@ async function safeSelect(table: string, select: string): Promise<any[]> {
   }
 }
 
-export async function getKpiConfig(): Promise<{ settings: KpiSettings; customRules: KpiCustomRule[] }> {
-  await requireAdmin()
+async function readKpiConfig(): Promise<{ settings: KpiSettings; customRules: KpiCustomRule[] }> {
   const [settingRows, ruleRows] = await Promise.all([
     safeSelect('kpi_settings', 'key, value_num'),
     safeSelect('kpi_custom_rules', 'id, name, metric, operator, threshold, adjustment_mmk, is_active, description'),
@@ -52,6 +54,11 @@ export async function getKpiConfig(): Promise<{ settings: KpiSettings; customRul
   }
 }
 
+export async function getKpiConfig() {
+  await requireAdmin()
+  return readKpiConfig()
+}
+
 function inPeriod(dateValue: unknown, period: KpiPeriod, bounds?: { start: string; end: string }): boolean {
   if (period === 'all_time') return true
   const value = String(dateValue ?? '').slice(0, 10)
@@ -63,15 +70,14 @@ export interface WorkerKpiReportRow extends WorkerKpiResult {
   stats: WorkerKpiStats
 }
 
-export async function getWorkersKpiReport(period: KpiPeriod): Promise<{ period: KpiPeriod; rows: WorkerKpiReportRow[]; settings: KpiSettings }> {
-  await requireAdmin()
+async function buildKpiReport(period: KpiPeriod, workerId?: string): Promise<{ period: KpiPeriod; rows: WorkerKpiReportRow[]; settings: KpiSettings }> {
   const [{ settings, customRules }, workers, assignments, shifts, complaints, feedback] = await Promise.all([
-    getKpiConfig(),
-    safeSelect('workers', 'id, name, tier, branch, employment_status'),
-    safeSelect('booking_assignments', 'worker_id, booking_id, assignment_status, booking:bookings(id, service_date, status)'),
-    safeSelect('worker_shifts', 'worker_id, booking_id, status, scheduled_at, created_at, booking:bookings(service_date)'),
-    safeSelect('worker_complaints', 'worker_id, booking_id, status, created_at, booking:bookings(service_date)'),
-    getUnifiedFeedbackRecords(),
+    readKpiConfig(),
+    safeSelect('workers', 'id, name, tier, branch, employment_status', workerId),
+    safeSelect('booking_assignments', 'worker_id, booking_id, assignment_status, booking:bookings(id, service_date, status)', workerId),
+    safeSelect('worker_shifts', 'worker_id, booking_id, status, scheduled_at, created_at, booking:bookings(service_date)', workerId),
+    safeSelect('worker_complaints', 'worker_id, booking_id, status, created_at, booking:bookings(service_date)', workerId),
+    getUnifiedFeedbackRecords(workerId),
   ])
   const bounds = period === 'all_time' ? undefined : getYangonMonthBounds(period)
   const bookingDate = (row: any) => row?.booking?.service_date ?? row?.service_date ?? row?.scheduled_at ?? row?.created_at
@@ -121,4 +127,15 @@ export async function getWorkersKpiReport(period: KpiPeriod): Promise<{ period: 
     }
   }).sort((a, b) => b.totalScore - a.totalScore)
   return { period, rows, settings }
+}
+
+export async function getWorkersKpiReport(period: KpiPeriod) {
+  await requireAdmin()
+  return buildKpiReport(period)
+}
+
+export async function getAuthenticatedWorkerKpiReport(workerId: string, period: KpiPeriod) {
+  const worker = await getAuthenticatedWorker()
+  if (!worker || worker.id !== workerId) throw new Error('Unauthorized')
+  return buildKpiReport(period, workerId)
 }

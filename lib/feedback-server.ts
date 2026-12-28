@@ -59,7 +59,10 @@ export async function getUnifiedFeedbackRecords(workerId?: string): Promise<Unif
   const bookingByNumber = new Map(bookings.map((row) => [String(row?.booking_number ?? ''), row]))
 
   const [legacyRows, orderRows, workerRows] = await Promise.all([
-    getRows('feedback', 'id, order_number, rating, comment, worker_name, tags, submitted_at', (query) => query.order('submitted_at', { ascending: false })),
+    workerId && bookingByNumber.size === 0 ? Promise.resolve([]) : getRows('feedback', 'id, order_number, rating, comment, worker_name, tags, submitted_at', (query) => {
+      const scoped = workerId ? query.in('order_number', Array.from(bookingByNumber.keys())) : query
+      return scoped.order('submitted_at', { ascending: false })
+    }),
     getRows('order_feedback', 'id, booking_id, worker_id, rating, comment, submitted_at, source', (query) => workerId ? query.eq('worker_id', workerId).order('submitted_at', { ascending: false }) : query.order('submitted_at', { ascending: false })),
     getRows('worker_feedback', 'id, booking_id, worker_id, rating, notes, created_at', (query) => workerId ? query.eq('worker_id', workerId).order('created_at', { ascending: false }) : query.order('created_at', { ascending: false })),
   ])
