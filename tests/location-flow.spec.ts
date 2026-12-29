@@ -180,6 +180,13 @@ test('nearby filters active OSM stops and returns the closest distance in metres
   expect(Object.fromEntries(filters[0])).toMatchObject({ source: 'eq.osm', is_active: 'eq.true', branch: 'eq.mandalay' })
 })
 
+test('Yangon nearby includes YRTA and legacy OSM stops', async () => {
+  const { filters } = pinFixture()
+  const response = await GET(new NextRequest('http://localhost/api/location/nearby?branch=yangon&lat=16.81&lng=96.15'))
+  expect(response.status).toBe(200)
+  expect(Object.fromEntries(filters[0])).toMatchObject({ source: 'in.(yrta,osm)', is_active: 'eq.true', branch: 'eq.yangon' })
+})
+
 test('pin-confirm rejects invalid coordinates and expired links without sending', async () => {
   const { post, sent, row, writes } = pinFixture()
   for (const values of [{ lat: 30 }, { lng: 0 }, { lat: '21.88' }, { lng: null }, { sessionId: 'invalid' }]) {

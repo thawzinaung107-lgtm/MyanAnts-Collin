@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { nearestOsmStop } from '@/lib/bus-stops'
+import { nearestBusStop } from '@/lib/bus-stops'
 import { ADDRESS_PROMPT, LOCATION_ACK, setLocation, validMyanmarCoordinates } from '@/lib/location-prompt'
 import { consumeLocationSession, findLocationSession, uuidPattern } from '@/lib/location-session'
 import { sendText, sendTextWithQuickReplies } from '@/lib/messenger'
@@ -22,7 +22,7 @@ export async function POST(request: NextRequest) {
     const session = await findLocationSession(sessionId)
     if (!session) return expired()
     const fields = { ...session.fields }
-    const nearest = busStopId ? await nearestOsmStop(session.branch, lat, lng).catch(() => null) : null
+    const nearest = busStopId ? await nearestBusStop(session.branch, lat, lng).catch(() => null) : null
     setLocation(fields, { source: 'pin_drop', lat, lng, stop: nearest && nearest.id === busStopId ? nearest : undefined })
 
     if (session.channel === 'telegram') {

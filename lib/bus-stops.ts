@@ -2,18 +2,25 @@ export type Branch = 'yangon' | 'mandalay'
 export type BusStop = {
   id: string; osm_id: number | null; branch: Branch; township: string
   name_my: string; name_en: string | null; lat: number; lng: number
-  is_featured: boolean; is_active: boolean; sort_order: number; source: 'osm' | 'admin'
+  is_featured: boolean; is_active: boolean; sort_order: number; source: 'osm' | 'yrta' | 'admin'
+  external_id?: string | null; route_count?: number
 }
 
 export async function getFeaturedBusStopsByTownship(branch: Branch, township: string, limit = 8): Promise<BusStop[]> {
   const { supabaseRead } = await import('@/lib/supabase')
-  const fetchStops = (featured: boolean) => {
+  const fetchStops = (featured: boolean, curated = false) => {
     let query = supabaseRead.from('bus_stops').select('*').eq('branch', branch).eq('township', township).eq('is_active', true)
     if (featured) query = query.eq('is_featured', true)
+    // Legacy Yangon OSM features start at order 0 and would displace the sixth hub.
+    if (curated) query = query.in('source', ['yrta', 'admin'])
     return query.order('sort_order').order('id').limit(limit)
   }
-  const featured = await fetchStops(true)
+  let featured = await fetchStops(true, branch === 'yangon')
   if (featured.error) throw new Error(featured.error.message)
+  if (branch === 'yangon' && !featured.data?.length) {
+    featured = await fetchStops(true)
+    if (featured.error) throw new Error(featured.error.message)
+  }
   if (featured.data?.length) return featured.data as BusStop[]
   const fallback = await fetchStops(false)
   if (fallback.error) throw new Error(fallback.error.message)
@@ -39,14 +46,15 @@ export async function getBusStopById(id: string, branch: Branch, township: strin
 
 type Hint = Pick<BusStop, 'id' | 'name_my' | 'name_en' | 'township' | 'lat' | 'lng'>
 
-export async function nearestOsmStop(branch: Branch, lat: number, lng: number) {
+export async function nearestBusStop(branch: Branch, lat: number, lng: number) {
   const { supabaseRead } = await import('@/lib/supabase')
   let nearest: (Hint & { distance_m: number }) | null = null
   const rad = Math.PI / 180
   // A branch can exceed the PostgREST row limit. Keep only the closest match.
   for (let offset = 0; ; offset += 500) {
-    const { data, error } = await supabaseRead.from('bus_stops').select('id,name_my,name_en,township,lat,lng')
-      .eq('branch', branch).eq('source', 'osm').eq('is_active', true).order('id').range(offset, offset + 499)
+    const query = supabaseRead.from('bus_stops').select('id,name_my,name_en,township,lat,lng')
+      .eq('branch', branch).eq('is_active', true).order('id').range(offset, offset + 499)
+    const { data, error } = branch === 'yangon' ? await query.in('source', ['yrta', 'osm']) : await query.eq('source', 'osm')
     if (error) throw new Error('Could not load stops')
     for (const stop of data ?? []) {
       const a = Math.sin((stop?.lat - lat) * rad / 2) ** 2 + Math.cos(lat * rad) * Math.cos(stop?.lat * rad)
