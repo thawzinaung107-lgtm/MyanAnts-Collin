@@ -4,6 +4,7 @@
  */
 
 import { PAYMENT_INFO_LINES } from '@/lib/payment-info'
+import { formatBusStopQuickReplyLabel } from '@/lib/bus-stops'
 import { supabaseAdmin } from './supabase'
 
 const PAGE_ACCESS_TOKEN = process.env.MESSENGER_PAGE_ACCESS_TOKEN!
@@ -35,7 +36,14 @@ export async function sendTextWithQuickReplies(
   text: string,
   quickReplies: QuickReply[]
 ): Promise<void> {
-  await sendMessage(recipientPsid, { text, quick_replies: quickReplies })
+  await sendMessage(recipientPsid, { text, quick_replies: quickReplies.slice(0, 13).map(reply =>
+    reply.title ? { ...reply, title: formatBusStopQuickReplyLabel(reply.title) } : reply) })
+}
+
+export async function sendUrlButton(recipientPsid: string, text: string, buttonTitle: string, url: string): Promise<void> {
+  await sendMessage(recipientPsid, {
+    attachment: { type: 'template', payload: { template_type: 'button', text, buttons: [{ type: 'web_url', title: buttonTitle, url }] } },
+  })
 }
 
 /**
@@ -58,7 +66,7 @@ export async function sendTypingIndicator(
 /**
  * Core send function — wraps the Messenger Send API.
  */
-async function sendMessage(recipientPsid: string, message: TextMessage): Promise<void> {
+async function sendMessage(recipientPsid: string, message: TextMessage | { attachment: unknown }): Promise<void> {
   const res = await fetch(`${MESSENGER_API_URL}?access_token=${PAGE_ACCESS_TOKEN}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

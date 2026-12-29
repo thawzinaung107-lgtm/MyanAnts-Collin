@@ -40,6 +40,7 @@ import type { BookingDetailRow, ActiveWorker, BookingAddonRow } from '../../acti
 import type { BookingStatus } from '@/types/database'
 import { formatDateLong, formatMMK, shiftToLabel, tierLabel } from '@/lib/admin-formatters'
 import { renderWorkerSMS, renderCustomerSMS, renderSurveySMS } from '@/lib/sms-templates'
+import { bookingDirections } from '@/lib/osm-directions'
 import { OPS_PHONES } from '@/lib/ops-config'
 import StatusBadge from '@/app/admin/components/StatusBadge'
 import PaymentSlip from '@/app/admin/components/PaymentSlip'
@@ -344,6 +345,7 @@ export default function BookingDetailPage() {
   const smsComplete = !!booking?.worker_sms_sent && !!booking?.customer_sms_sent
   const canComplete = booking?.status !== 'completed' && booking?.status !== 'cancelled' && smsComplete
   const addonSummary = bookingAddons.map((a) => ({ addon_name: a.addon_name, quantity: a.quantity }))
+  const directions = bookingDirections(booking.location_lat, booking.location_lng)
   const serviceDateDisplay = `${formatDateLong(booking.service_date)} — ${shiftToLabel(booking.shift)}`
   const serviceTierDisplay = `${tierLabel(booking.service?.tier ?? 'standard')} ${booking.service?.duration_hours ?? 3}hr · ${booking.team_size ?? 1} ယောက်`
   const workerSmsText = renderWorkerSMS({
@@ -461,7 +463,7 @@ export default function BookingDetailPage() {
                     icon={MapPin}
                   />
                 )}
-                {booking.customer.bus_stop && (
+                {!booking.bus_stop_name && booking.customer.bus_stop && (
                   <InfoRow label="ကားမှတ်တိုင်" value={booking.customer.bus_stop} icon={MapPin} />
                 )}
                 {booking.customer.address && (
@@ -485,6 +487,13 @@ export default function BookingDetailPage() {
               <p className="text-sm text-zinc-400 py-2">Customer info not found</p>
             )}
           </div>
+
+          {(booking.bus_stop_name || booking.location_source || directions) && <section className="bg-white border border-zinc-200 rounded-xl shadow-sm p-5">
+            <h2 className="text-xs font-semibold text-zinc-400 uppercase">နေရာအချက်အလက်</h2>
+            {booking.bus_stop_name && <InfoRow label="ကားမှတ်တိုင်" value={booking.bus_stop_name} icon={MapPin} />}
+            {booking.location_source && <InfoRow label="Location source" value={<span className="rounded bg-green-50 px-2 py-1 text-green-700">{booking.location_source}</span>} />}
+            {directions && <a className="text-blue-700 underline" target="_blank" rel="noopener noreferrer" href={directions.url}>🗺️ OSM ဖြင့် လမ်းကြောင်းကြည့်မည်</a>}
+          </section>}
 
           {/* Fee Breakdown */}
           <div className="bg-white border border-zinc-200 rounded-xl shadow-sm p-5">

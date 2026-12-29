@@ -38,6 +38,11 @@ import {
 import { sanitizePhone, toAsciiDigits } from '@/lib/phone-utils'
 import { QUICK_RATE_PREFIX, parseQuickRatePayload, recordQuickFeedback, buildQuickRateReplyText } from '@/lib/feedback-quick-rate'
 import { supabaseAdmin } from '@/lib/supabase'
+import { getBusStopById, getFeaturedBusStopsByTownship } from '@/lib/bus-stops'
+import {
+  bookingArea, clearLocation, LOCATION_ACK, MANUAL_PROMPT, prepareLocationPrompt,
+  privateAddress, setLocation, STALE_CHOICE, telegramLocationKeyboard, validMyanmarCoordinates,
+} from '@/lib/location-prompt'
 import type { Booking } from '@/types/database'
 import type { InsertMessageLog } from '@/types/database'
 
@@ -76,6 +81,7 @@ export interface TelegramUpdate {
     message_id?: number
     chat?: { id?: number | string }
     text?: string
+    location?: { latitude: number; longitude: number }
     date?: number
   }
   callback_query?: {
@@ -101,6 +107,7 @@ interface TelegramExternalMessage {
 }
 
 interface TelegramServiceRequest {
+  is_bot_paused?: boolean
   created_at?: string
   id: string
   ai_reply_count?: number | null
@@ -117,6 +124,8 @@ interface TelegramWebhookResult {
 }
 
 export interface TelegramWebhookDependencies {
+  featuredStops?: typeof getFeaturedBusStopsByTownship
+  findStop?: typeof getBusStopById
   findExternalMessage: (externalMessageId: string) => Promise<boolean>
   insertExternalMessage: (message: TelegramExternalMessage) => Promise<{ duplicate?: boolean; error?: string }>
   logMessage: (entry: InsertMessageLog) => Promise<{ error?: string }>
@@ -269,7 +278,7 @@ function mergeIntentFields(
   if (date) fields.date = date
   if (intent?.shift) fields.shift = intent.shift
   if (intent?.township) fields.township = intent.township
-  if (intent?.bus_stop) fields.bus_stop = intent.bus_stop
+  if (intent?.bus_stop && !existing.location_source) fields.bus_stop = intent.bus_stop
   if (intent?.address) fields.address = intent.address
   if (intent?.team_size) fields.team_size = intent.team_size
   if (!existing.customer_name && intent?.customer_name) fields.customer_name = intent.customer_name
@@ -385,7 +394,8 @@ class SupersededProfileTurn extends Error {}
 
 function profileTurn(request: TelegramServiceRequest) {
   const fields = request.collected_fields_json
-  return fields?.saved_location || fields?.saved_phone ? request.ai_reply_count ?? undefined : undefined
+  return fields?.saved_location || fields?.saved_phone || fields?.pin_session_id || fields?.location_source || fields?.awaiting_location_manual
+    ? request.ai_reply_count ?? undefined : undefined
 }
 
 function profileChoice(requestId: string, fields: Record<string, unknown>) {
@@ -435,6 +445,10 @@ async function advanceCollection(
 ): Promise<CollectionResult> {
   const { serviceRequest, chatId, intent, prefix, acknowledgement } = input
   const collectedFields = input.fields
+  if (typeof collectedFields.bus_stop === 'string' && collectedFields.bus_stop.trim() && !collectedFields.location_source) {
+    if (privateAddress(collectedFields.bus_stop)) delete collectedFields.bus_stop
+    else setLocation(collectedFields, { source: 'text_only', name: collectedFields.bus_stop })
+  }
   const missingFields = getMissingTelegramBookingFields(collectedFields)
 
   if (missingFields.length === 0 && deps.prepareBooking) {
@@ -475,12 +489,24 @@ async function advanceCollection(
   }
 
   collectedFields.awaiting_field = next.label
+  const newTownship = collectedFields.township && !serviceRequest.collected_fields_json?.township
+  if ((newTownship || collectedFields.awaiting_location_manual || next.key === 'address' || next.key === 'bus_stop') && !collectedFields.location_source) {
+    if (collectedFields.awaiting_location_manual) {
+      collectedFields.awaiting_field = 'အနီးဆုံးကားမှတ်တိုင်'
+      return { text: withPrefix(prefix, MANUAL_PROMPT), fields: collectedFields, persisted: false }
+    }
+    if (newTownship && next.key !== 'address') collectedFields.awaiting_field = 'အနီးဆုံးကားမှတ်တိုင်'
+    const prompt = await prepareLocationPrompt(collectedFields, deps.featuredStops)
+    const address = next.key === 'address' ? ' လိပ်စာလေးလည်း ရိုက်ပို့နိုင်ပါတယ်ရှင်။' : ''
+    return { text: withPrefix(prefix, `${acknowledgement}\n${prompt.text}${address}`.trim()),
+      markup: telegramLocationKeyboard(prompt.stops, prompt.sessionId), fields: collectedFields, persisted: false }
+  }
   if (next.key === 'township' && collectedFields.saved_location) collectedFields.awaiting_field = 'address_choice'
   if (next.key === 'phone' && collectedFields.saved_phone) collectedFields.awaiting_field = 'phone_choice'
   const choice = profileChoice(serviceRequest.id, collectedFields)
   if (choice) {
     return {
-      text: [acknowledgement, choice.text].filter(Boolean).join('\n'),
+      text: withPrefix(prefix, [acknowledgement, choice.text].filter(Boolean).join('\n')),
       markup: choice.markup,
       fields: collectedFields, persisted: false,
     }
@@ -507,7 +533,7 @@ async function persistCollectedFields(
   }, profileTurn(serviceRequest))
   if (requestUpdate.stale) throw new SupersededProfileTurn()
   if (requestUpdate.error) {
-    if (profileTurn(serviceRequest) !== undefined) throw new Error(requestUpdate.error)
+    if (profileTurn(serviceRequest) !== undefined || fields.pin_session_id) throw new Error(requestUpdate.error)
     await safeLogError(deps, requestUpdate.error, { ...context, stage: 'update_service_request' })
   }
 }
@@ -669,6 +695,24 @@ async function handleTelegramCallback(
     return deps.choosePayment(chatId, callback.data)
   }
 
+  if (callback.data?.startsWith('BUSSTOP:')) {
+    await answerCallback(deps, callback.id, 'စစ်ဆေးပေးနေပါတယ်ရှင်', { chat_id: chatId })
+    const fields = { ...serviceRequest.collected_fields_json }
+    if (serviceRequest.conversation_state !== 'collecting' || isFinalizedRequest(serviceRequest) ||
+        !fields.pin_session_id || !fields.township || fields.location_source) return { text: STALE_CHOICE }
+    const action = callback.data.slice('BUSSTOP:'.length)
+    if (action === 'MANUAL') {
+      clearLocation(fields)
+      fields.awaiting_location_manual = true
+    } else {
+      const { branch, township } = bookingArea(fields)
+      const stop = await deps.findStop?.(action, branch, township)
+      if (!stop?.is_active || stop?.township !== township || stop?.branch !== branch) return { text: STALE_CHOICE }
+      setLocation(fields, { source: 'bus_stop', stop })
+    }
+    return continueTelegramLocation(serviceRequest, chatId, fields, deps)
+  }
+
   if (selected) {
     const fields = { ...serviceRequest.collected_fields_json }
     await answerCallback(deps, callback.id, 'မှတ်ထားပေးပါပြီရှင်', { chat_id: chatId })
@@ -678,7 +722,7 @@ async function handleTelegramCallback(
       } else {
         delete fields.township
         delete fields.address
-        delete fields.bus_stop
+        clearLocation(fields)
         if (fields.phone) fields.saved_phone = fields.phone
         delete fields.phone
       }
@@ -785,6 +829,15 @@ async function handleTelegramCallback(
   }
 }
 
+export async function continueTelegramLocation(serviceRequest: TelegramServiceRequest, chatId: string,
+  fields: Record<string, unknown>, deps: TelegramWebhookDependencies) {
+  const context = { chat_id: chatId }
+  const result = await advanceCollection({ serviceRequest, chatId, fields, intent: null,
+    prefix: fields.location_source ? LOCATION_ACK : '', acknowledgement: '' }, deps, context)
+  if (!result.persisted) await persistCollectedFields(serviceRequest, result.fields, null, deps, context)
+  return { text: result.text, markup: result.markup }
+}
+
 // ── Update processing ─────────────────────────────────────────────────────────
 
 export async function processTelegramUpdate(
@@ -810,7 +863,7 @@ export async function processTelegramUpdate(
   }
 
   const chatId = String(chatIdValue)
-  const inboundText = callback?.data ?? message?.text ?? ''
+  const inboundText = callback?.data ?? message?.text ?? (message?.location ? '[location]' : '')
   const externalId = externalMessageId(update.update_id)
   const startedAt = performance.now()
   const context = { update_id: update.update_id, chat_id: chatId }
@@ -887,6 +940,8 @@ export async function processTelegramUpdate(
     return { status: 500, body: { status: 'error' } }
   }
 
+  if (serviceRequest.is_bot_paused) return { status: 200, body: { status: 'paused' } }
+
   // Only the buttons on the current prompt can advance a saved-profile choice.
   // /start can recover the keyboard if delivery failed or the message was deleted.
   const pendingChoice = serviceRequest.conversation_state === 'collecting' && !isFinalizedRequest(serviceRequest)
@@ -922,7 +977,22 @@ export async function processTelegramUpdate(
       const textAction = parseTextAction(messageText)
       const inBookingFlow = isActiveBookingRequest(serviceRequest)
       const greeting = !isNonText && !textAction ? await prefillProfile(serviceRequest, chatId, deps) : ''
-      if (isNonText) {
+      if (message?.location) {
+        const { latitude: lat, longitude: lng } = message.location
+        const fields = { ...serviceRequest.collected_fields_json }
+        if (!validMyanmarCoordinates(lat, lng)) {
+          reply = 'မြန်မာနိုင်ငံအတွင်းက ဝန်ဆောင်မှုယူမယ့်နေရာလေး ပြန်ပို့ပေးပါရှင်။'
+        } else if (pendingChoice || serviceRequest.conversation_state !== 'collecting' || isFinalizedRequest(serviceRequest) ||
+          (message.from?.id != null && String(message.from.id) !== chatId)) {
+          reply = pendingChoice?.text ?? 'Booking အတွက် ဝန်ဆောင်မှုကို အရင်ရွေးပေးပါရှင်။'
+          replyMarkup = pendingChoice?.markup ?? serviceKeyboard()
+        } else {
+          setLocation(fields, { source: 'pin_drop', lat, lng })
+          const result = await continueTelegramLocation(serviceRequest, chatId, fields, deps)
+          reply = result.text
+          replyMarkup = result.markup
+        }
+      } else if (isNonText) {
         const slip = message && (message.photo?.length || message.document)
           ? await deps.receiveSlip?.(chatId, message)
           : null
@@ -933,6 +1003,12 @@ export async function processTelegramUpdate(
         if (greeting) await persistCollectedFields(serviceRequest, { ...serviceRequest.collected_fields_json }, null, deps, context)
         reply = pendingChoice?.text ?? telegramWelcomeMessage()
         replyMarkup = pendingChoice?.markup ?? serviceKeyboard()
+      } else if (serviceRequest.collected_fields_json?.awaiting_location_manual && messageText.trim() && !looksLikeQuestion(messageText)) {
+        const fields = { ...serviceRequest.collected_fields_json }
+        if (!privateAddress(messageText)) setLocation(fields, { source: 'text_only', name: messageText })
+        const result = await continueTelegramLocation(serviceRequest, chatId, fields, deps)
+        reply = result.text
+        replyMarkup = result.markup
       } else if (textAction) {
         const callbackResult = await handleTelegramCallback({
           id: undefined,
@@ -1006,6 +1082,21 @@ export async function processTelegramUpdate(
             }
           }
 
+          if (currentFields.township && bookingArea(currentFields).township !== bookingArea(collectedFields).township) {
+            clearLocation(collectedFields)
+            if (!intent?.address) delete collectedFields.address
+            if (intent?.bus_stop) collectedFields.bus_stop = intent.bus_stop
+          } else if (currentFields.location_source) {
+            collectedFields.bus_stop = currentFields.bus_stop
+          } else if (currentFields.pin_session_id && !isQuestion && !answerPrefix && useKeywords && awaitingKey === 'address' &&
+              !collectedFields.bus_stop && !privateAddress(messageText) && !/လမ်း|ရပ်ကွက်|\bstreet\b|\broad\b|\blane\b/i.test(messageText)) {
+            // With no AI, distinguish a plain landmark from an address-first reply.
+            delete collectedFields.address
+            collectedFields.bus_stop = messageText.trim()
+          } else if (currentFields.pin_session_id && !isQuestion && !answerPrefix && !collectedFields.bus_stop &&
+            (awaitingKey === 'bus_stop' || (!collectedFields.address && awaitingKey === 'address'))) {
+            collectedFields.bus_stop = messageText.trim()
+          }
           // History may include the previous address and phone. Neither is a selection.
           if (currentFields.saved_location) {
             delete collectedFields.township
@@ -1101,7 +1192,7 @@ export function createSupabaseDependencies(): TelegramWebhookDependencies {
     async findServiceRequest(chatId, includeClosed = false) {
       let query = supabaseAdmin
         .from('service_requests')
-        .select('id, created_at, ai_reply_count, conversation_state, status, customer_id, booking_id, collected_fields_json')
+        .select('id, created_at, ai_reply_count, conversation_state, status, customer_id, booking_id, collected_fields_json, is_bot_paused')
         .eq('source_channel', TELEGRAM_CHANNEL)
         .eq('reply_channel_user_id', chatId)
       if (!includeClosed) {
@@ -1173,6 +1264,8 @@ export function createSupabaseDependencies(): TelegramWebhookDependencies {
       if (error) throw new Error(`Telegram booking claim failed: ${error.message}`)
       return Boolean(data?.id)
     },
+    featuredStops: getFeaturedBusStopsByTownship,
+    findStop: getBusStopById,
     extractIntent: extractBookingIntentFromHistory,
     generateReply: async (history, text) => {
       const [pricing, settings] = await Promise.all([fetchPricingData(), getPricingSettings()])

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import sharp from 'sharp'
 import { supabaseAdmin } from '@/lib/supabase'
-import { downloadTelegramImage, type TelegramInlineKeyboardMarkup } from '@/lib/telegram'
+import { downloadTelegramImage, type TelegramCallbackKeyboard as TelegramInlineKeyboardMarkup } from '@/lib/telegram'
 import { PAYMENT_CHOICES, PAYMENT_DETAILS, type PaymentChoice } from '@/lib/payment-info'
 import { formatPaymentDetail, getEnabledPaymentChoices, getPaymentSettingMap } from '@/lib/payment-settings'
 import { SLIP_BUCKET } from '@/lib/payment-slips'

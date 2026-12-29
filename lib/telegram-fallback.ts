@@ -7,8 +7,8 @@
  * used on that path. Pure functions only — no database, no network.
  */
 import { toAsciiDigits } from '@/lib/phone-utils'
-import { TOWNSHIPS } from '@/lib/townships'
-import type { TelegramInlineKeyboardButton, TelegramInlineKeyboardMarkup } from '@/lib/telegram'
+import { TOWNSHIP_ALIASES } from '@/lib/townships'
+import type { TelegramInlineKeyboardButton, TelegramCallbackKeyboard as TelegramInlineKeyboardMarkup } from '@/lib/telegram'
 
 // ── Inline button options ─────────────────────────────────────────────────────
 
@@ -243,49 +243,6 @@ function matchShift(text: string): string | null {
 }
 
 // ── Township and location ─────────────────────────────────────────────────────
-
-const TOWNSHIP_BURMESE: Record<string, string> = {
-  Hlaing: 'လှိုင်',
-  Yankin: 'ရန်ကင်း',
-  Tamwe: 'တာမွေ',
-  Mayangon: 'မရမ်းကုန်း',
-  Sanchaung: 'စမ်းချောင်း',
-  Bahan: 'ဗဟန်း',
-  Dagon: 'ဒဂုံ',
-  Kamayut: 'ကမာရွတ်',
-  Insein: 'အင်းစိန်',
-  'North Okkalapa': 'မြောက်ဥက္ကလာပ',
-  'South Okkalapa': 'တောင်ဥက္ကလာပ',
-  Thaketa: 'သာကေတ',
-  Mingaladon: 'မင်္ဂလာဒုံ',
-  Shwepyitha: 'ရွှေပြည်သာ',
-  'Hlaing Tharyar': 'လှိုင်သာယာ',
-  'North Dagon': 'မြောက်ဒဂုံ',
-  'South Dagon': 'တောင်ဒဂုံ',
-  'East Dagon': 'အရှေ့ဒဂုံ',
-  Latha: 'လသာ',
-  Pabedan: 'ပန်းဘဲတန်',
-  Kyauktada: 'ကျောက်တံတား',
-  Botahtaung: 'ဗိုလ်တထောင်',
-  Pazundaung: 'ပုဇွန်တောင်',
-  'Mingala Taungnyunt': 'မင်္ဂလာတောင်ညွန့်',
-  Thingangyun: 'သင်္ဃန်းကျွန်း',
-  Dawbon: 'ဒေါပုံ',
-  Chanmyathazi: 'ချမ်းမြသာစည်',
-  Mahaaungmyay: 'မဟာအောင်မြေ',
-  Chanayethazan: 'ချမ်းအေးသာစံ',
-  Pyigyidagun: 'ပြည်ကြီးတံခွန်',
-  Amarapura: 'အမရပူရ',
-  Patheingyi: 'ပုသိမ်ကြီး',
-}
-
-/** Lower-cased alias (English or Burmese) → canonical township name. */
-const TOWNSHIP_ALIASES = new Map<string, string>()
-for (const name of Object.values(TOWNSHIPS).flat()) {
-  TOWNSHIP_ALIASES.set(name.toLowerCase(), name)
-  const burmese = TOWNSHIP_BURMESE[name]
-  if (burmese) TOWNSHIP_ALIASES.set(burmese, name)
-}
 
 const SEGMENT_SPLIT = /[၊,။\n|]+|(?<!\d)\/|\/(?!\d)/
 const BUS_STOP_MARKERS = /မှတ်တိုင်|ဘူတာရုံ|ကားဂိတ်|စျေးတန်း/

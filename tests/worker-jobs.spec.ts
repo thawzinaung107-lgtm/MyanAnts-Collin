@@ -103,3 +103,17 @@ test('preserves the SMS gate and permits completion retry', async () => {
   expect(tables.booking_assignments[0].assignment_status).toBe('completed')
   await expect(jobs.updateJobExecutionStep('w1', 'a1', 'complete')).rejects.toThrow('SMS_GATE_BLOCKED')
 })
+
+
+test('releases navigation coordinates only after the existing address gate', async () => {
+  const before = fixture('2026-11-30T10:59:59Z')
+  Object.assign(before.booking, { bus_stop_name: 'Landmark', location_lat: 16.8, location_lng: 96.15 })
+  await before.jobs.respondToJobOffer('w1', 'a1', 'accept')
+  const hidden = await before.jobs.getWorkerJobDetail('w1', 'a1')
+  expect(hidden?.bookings).toMatchObject({ bus_stop_name: 'Landmark', location_lat: null, location_lng: null })
+  const after = fixture('2026-11-30T11:00:00Z')
+  Object.assign(after.booking, { bus_stop_name: 'Landmark', location_lat: 16.8, location_lng: 96.15 })
+  await after.jobs.respondToJobOffer('w1', 'a1', 'accept')
+  const visible = await after.jobs.getWorkerJobDetail('w1', 'a1')
+  expect(visible?.bookings).toMatchObject({ bus_stop_name: 'Landmark', location_lat: 16.8, location_lng: 96.15 })
+})

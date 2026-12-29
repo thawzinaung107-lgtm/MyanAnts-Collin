@@ -95,6 +95,11 @@ export interface PendingPayload {
   totalPrice: number
   packageId: string            // 'none' when not a package booking
   sessionLabel: string         // 'none' when not a package booking
+  busStopId?: string
+  busStopName?: string
+  locationLat?: number
+  locationLng?: number
+  locationSource?: 'pin_drop' | 'bus_stop' | 'text_only'
 }
 
 // ── Payload encode / decode ───────────────────────────────────────────────────
@@ -465,6 +470,11 @@ export async function createBooking(
       cancellation_fee: 0,
       payment_method: p.packageId !== 'none' ? 'package' : 'prepaid',
       package_id: p.packageId !== 'none' ? p.packageId : null,
+      bus_stop_id: p.busStopId ?? null,
+      bus_stop_name: p.busStopName ?? null,
+      location_lat: p.locationLat ?? null,
+      location_lng: p.locationLng ?? null,
+      location_source: p.locationSource ?? null,
     })
     .select()
     .single()
@@ -482,10 +492,26 @@ export async function createBooking(
   if (!booking) throw new Error('createBooking INSERT failed: no booking returned')
 
   // Step 2 — move to pending_assignment
-  await supabaseAdmin
+  const { error: statusError } = await supabaseAdmin
     .from('bookings')
     .update({ status: 'pending_assignment', updated_at: new Date().toISOString() })
-    .eq('id', booking.id)
+    .eq('id', booking?.id)
+  if (statusError) console.error('[createBooking] assignment status update failed:', statusError.message)
+
+  // The booking is already durable. A profile sync failure must never trigger another INSERT.
+  if (Number.isFinite(p.locationLat) && Number.isFinite(p.locationLng)) {
+    try {
+      const { error } = await supabaseAdmin.from('customers').update({
+        default_bus_stop_id: p.busStopId ?? null,
+        default_lat: p.locationLat,
+        default_lng: p.locationLng,
+        updated_at: new Date().toISOString(),
+      }).eq('id', customerId)
+      if (error) throw error
+    } catch {
+      console.error('[createBooking] customer location update failed')
+    }
+  }
 
   if (addonIds?.length) {
     try {

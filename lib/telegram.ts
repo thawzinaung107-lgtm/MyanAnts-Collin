@@ -2,14 +2,11 @@
 
 const TELEGRAM_API_URL = 'https://api.telegram.org/bot'
 
-export interface TelegramInlineKeyboardButton {
-  text: string
-  callback_data: string
-}
+export type TelegramInlineKeyboardButton = { text: string; callback_data: string; url?: never }
+type UrlButton = { text: string; url: string; callback_data?: never }
 
-export interface TelegramInlineKeyboardMarkup {
-  inline_keyboard: TelegramInlineKeyboardButton[][]
-}
+export type TelegramCallbackKeyboard = { inline_keyboard: TelegramInlineKeyboardButton[][] }
+export type TelegramInlineKeyboardMarkup = { inline_keyboard: (TelegramInlineKeyboardButton | UrlButton)[][] }
 
 export interface TelegramSendMessageResponse {
   ok: boolean

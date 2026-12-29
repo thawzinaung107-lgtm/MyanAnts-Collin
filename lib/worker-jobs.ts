@@ -5,11 +5,11 @@ import { computeServiceEndTimeUtc } from '@/lib/followup-engine'
 
 export type Job = {
   id: string; assignment_status: string; booking_id: string
-  bookings: { id: string; booking_number: string; service_date: string; shift: string; status: string; team_size: number; special_notes: string | null; customer_id: string; feedback_link_token: string | null; customers: { id: string; name: string; phone: string; township: string | null; address: string | null } | null; services: { name: string; tier: string; duration_hours: number } | null; booking_addons: { addon_name: string; quantity: number }[] } | null
+  bookings: { id: string; booking_number: string; service_date: string; shift: string; status: string; team_size: number; bus_stop_name: string | null; location_lat: number | null; location_lng: number | null; special_notes: string | null; customer_id: string; feedback_link_token: string | null; customers: { id: string; name: string; phone: string; township: string | null; address: string | null } | null; services: { name: string; tier: string; duration_hours: number } | null; booking_addons: { addon_name: string; quantity: number }[] } | null
   shift?: { id: string; status: string | null; arrived_at: string | null } | null
 }
 type Db = typeof supabaseAdmin
-const selection = 'id,booking_id,assignment_status,bookings(id,booking_number,service_date,shift,status,team_size,special_notes,customer_id,feedback_link_token,customers(id,name,phone,township,address),services(name,tier,duration_hours),booking_addons(addon_name,quantity))'
+const selection = 'id,booking_id,assignment_status,bookings(id,booking_number,service_date,shift,status,team_size,bus_stop_name,location_lat,location_lng,special_notes,customer_id,feedback_link_token,customers(id,name,phone,township,address),services(name,tier,duration_hours),booking_addons(addon_name,quantity))'
 const fail = (error: { message: string } | null) => { if (error) throw new Error(error.message) }
 
 // Injectable client and clock keep unit tests isolated from the database.
@@ -30,7 +30,7 @@ export function createWorkerJobs(db: Db = supabaseAdmin, clock = () => new Date(
     const now = clock()
     const release = new Date(`${b.service_date}T17:30:00+06:30`).getTime() - 86400000
     const released = job.assignment_status !== 'offered' && now.getTime() >= release
-    return { ...job, bookings: { ...b, feedback_link_token: null, special_notes: released ? b.special_notes : null, customers: b.customers ? { ...b.customers, name: released && getYangonTodayIso(now) >= b.service_date ? b.customers.name : '', phone: released ? b.customers.phone : '', address: released ? b.customers.address : null } : null } }
+    return { ...job, bookings: { ...b, feedback_link_token: null, location_lat: released ? b.location_lat : null, location_lng: released ? b.location_lng : null, special_notes: released ? b.special_notes : null, customers: b.customers ? { ...b.customers, name: released && getYangonTodayIso(now) >= b.service_date ? b.customers.name : '', phone: released ? b.customers.phone : '', address: released ? b.customers.address : null } : null } }
   }
   async function getWorkerJobs(workerId: string) {
     const { data, error } = await db.from('booking_assignments').select(selection).eq('worker_id', workerId).in('assignment_status', ['offered', 'accepted', 'completed']).order('created_at', { ascending: false })

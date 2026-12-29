@@ -1,4 +1,4 @@
-import type { TelegramInlineKeyboardMarkup } from '@/lib/telegram'
+import type { TelegramCallbackKeyboard } from '@/lib/telegram'
 
 export const QUICK_RATE_PREFIX = 'RATE:'
 export type QuickRating = 1 | 2 | 3 | 4 | 5
@@ -20,7 +20,7 @@ export function parseQuickRatePayload(payload: string): { bookingId: string; rat
   return match && match[0] === payload ? { bookingId: match[1], rating: Number(match[2]) as QuickRating } : null
 }
 const ratings: QuickRating[] = [5, 4, 3, 2, 1]
-export function buildTelegramStarKeyboard(bookingId: string): TelegramInlineKeyboardMarkup {
+export function buildTelegramStarKeyboard(bookingId: string): TelegramCallbackKeyboard {
   return { inline_keyboard: [ratings.map(rating => ({ text: `⭐ ${rating}`, callback_data: buildQuickRatePayload(bookingId, rating) }))] }
 }
 export function buildMessengerStarQuickReplies(bookingId: string) {

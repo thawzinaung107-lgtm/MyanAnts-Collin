@@ -97,6 +97,7 @@ function makeDeps(state: State): TelegramWebhookDependencies {
   }
 
   return {
+    featuredStops: async () => [],
     async findExternalMessage(id) {
       return state.externalIds.has(id)
     },
@@ -250,7 +251,9 @@ test.describe('Telegram webhook synthetic contract', () => {
         await tap('TG_BOOKING_CONFIRM')
         expect(state.replies).toHaveLength(8)
         expect(state.bookingCreates).toBe(0)
-        await tap(buttons![phone === 'old' ? 0 : 1].callback_data)
+        const phoneChoice = buttons?.[phone === 'old' ? 0 : 1]?.callback_data
+        if (!phoneChoice) throw new Error('Expected a phone callback button')
+        await tap(phoneChoice)
         if (phone === 'new') {
           expect(state.replies.at(-1)).toContain('ဖုန်းနံပါတ်')
           await send('123')

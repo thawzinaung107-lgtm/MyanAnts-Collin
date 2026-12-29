@@ -11,9 +11,8 @@ import {
   SHIFT_TIMES,
   type PendingPayload,
 } from '@/lib/booking-engine'
-import type { Branch, Customer } from '@/types/database'
-
-const DEFAULT_BRANCH: Branch = 'yangon'
+import type { Customer } from '@/types/database'
+import { bookingArea, bookingLocation, type LocationFields } from '@/lib/location-prompt'
 
 type TelegramCustomer = Customer & {
   telegram_chat_id?: string | null
@@ -27,7 +26,7 @@ export type TelegramProfile = {
   saved_location?: TelegramLocation
 }
 
-export interface TelegramBookingFields {
+export interface TelegramBookingFields extends LocationFields {
   service_type?: unknown
   date?: unknown
   shift?: unknown
@@ -80,9 +79,14 @@ const REQUIRED_BOOKING_FIELDS: Array<{ key: TelegramBookingFieldKey; label: stri
   { key: 'phone', label: 'ဖုန်းနံပါတ်' },
 ]
 
+function missing(fields: TelegramBookingFields, key: TelegramBookingFieldKey) {
+  if (key === 'bus_stop' && bookingLocation(fields).locationSource === 'pin_drop') return false
+  return !nonEmptyString(fields[key])
+}
+
 export function getMissingTelegramBookingFields(fields: TelegramBookingFields): string[] {
   return REQUIRED_BOOKING_FIELDS
-    .filter(({ key }) => !nonEmptyString(fields[key]))
+    .filter(({ key }) => missing(fields, key))
     .map(({ label }) => label)
 }
 
@@ -101,7 +105,7 @@ export function telegramBookingFieldKeyForLabel(label: unknown): TelegramBooking
 export function getNextMissingTelegramBookingField(
   fields: TelegramBookingFields,
 ): { key: TelegramBookingFieldKey; label: string } | null {
-  return REQUIRED_BOOKING_FIELDS.find(({ key }) => !nonEmptyString(fields[key])) ?? null
+  return REQUIRED_BOOKING_FIELDS.find(({ key }) => missing(fields, key)) ?? null
 }
 
 async function findTelegramCustomer(chatId: string): Promise<TelegramCustomer | null> {
@@ -139,7 +143,7 @@ export async function saveTelegramProfile(chatId: string, customerId: string, fi
   const bus_stop = nonEmptyString(fields.bus_stop)
   const name = nonEmptyString(fields.customer_name)
   const phone = nonEmptyString(fields.phone)
-  if (!address || !township || !bus_stop) throw new Error('Incomplete booking location')
+  if (!address || !township || missing(fields, 'bus_stop')) throw new Error('Incomplete booking location')
   const profile = { address, township, ...(name && { name }), ...(phone && { phone }), updated_at: new Date().toISOString() }
   const update = (values: typeof profile & { bus_stop?: string }) => supabaseAdmin.from('customers')
     .update(values).eq('id', customerId).eq('telegram_chat_id', chatId).select('id').single()
@@ -321,7 +325,8 @@ export async function prepareTelegramBooking(
     durationHours: service.duration_hours,
     tier: service.tier,
     date,
-    shift: shift === 'full_day' ? 'morning' : shift,
+    shift,
+    ...bookingLocation(fields),
     township,
     teamSize,
     basePrice: priceBreakdown.basePrice,
@@ -364,7 +369,7 @@ export async function prepareTelegramBooking(
       date,
       shift,
       township,
-      busStop,
+      busStop: busStop || 'မြေပုံ Pin',
       address,
       servicePrice: priceBreakdown.basePrice,
       totalPrice: priceBreakdown.totalPrice,
@@ -379,7 +384,7 @@ export async function createTelegramBooking(
   customerId: string,
   pendingPayload: PendingPayload,
 ) {
-  const booking = await createBooking(customerId, DEFAULT_BRANCH, pendingPayload)
+  const booking = await createBooking(customerId, bookingArea(pendingPayload).branch, pendingPayload)
 
   if (pendingPayload.packageId !== 'none') {
     const { data: packageRow, error: packageError } = await supabaseAdmin

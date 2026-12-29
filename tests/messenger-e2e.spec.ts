@@ -169,9 +169,10 @@ function validateReplies() {
     const reply = body.message
     expect(reply.quick_replies?.length ?? 0).toBeLessThanOrEqual(13)
     for (const button of reply.quick_replies ?? []) expect(button.title.length, button.title).toBeLessThanOrEqual(20)
-    expect(reply.text).not.toMatch(/ခင်ဗျ/)
-    expect(reply.text).not.toMatch(/(?<![\d,])(?:45,000|65,000|100,000|120,000|140,000|12,000|21,000)(?![\d,])/)
-    expect(reply.text).not.toMatch(/(?:urgent|holiday|survey|pro.?kit)[^\n]*\b(?:10,000|30,000)\s*ks/i)
+    const text = reply.text ?? reply.attachment?.payload?.text
+    expect(text).not.toMatch(/ခင်ဗျ/)
+    expect(text).not.toMatch(/(?<![\d,])(?:45,000|65,000|100,000|120,000|140,000|12,000|21,000)(?![\d,])/)
+    expect(text).not.toMatch(/(?:urgent|holiday|survey|pro.?kit)[^\n]*\b(?:10,000|30,000)\s*ks/i)
     for (const button of reply.quick_replies ?? []) {
       expect(button.title).not.toMatch(/(?<![\d,])(?:45,000|65,000|100,000|120,000|140,000|12,000|21,000)(?![\d,])/)
       expect(button.title).not.toMatch(/ခင်ဗျ|pro.?kit[^\n]*\b30,000/i)
@@ -180,6 +181,36 @@ function validateReplies() {
 }
 
 test.afterEach(() => validateReplies())
+
+for (const manual of [false, true]) test(`location menu, map URL and ${manual ? 'manual landmark' : 'featured stop'} reach booking`, async () => {
+  const psid = 'location-user'
+  await send(psid, { text: 'Hello' })
+  const request = tables.service_requests[0]
+  request.collected_fields_json = { customer_name: 'Su Su', phone: '09123456789', service_type: '3hr standard',
+    date: '2026-05-05', shift: 'morning', date_confirmed: true }
+  const stop = { id: 'stop-1', township: 'Bahan', branch: 'yangon', is_active: true, is_featured: true, name_my: 'ဈေးကွေ့', lat: 16.82, lng: 96.16 }
+  tables.bus_stops = manual ? [] : [stop]
+  setIntent({ intent: 'booking', township: 'ဗဟန်း' })
+  const menu = await send(psid, { text: 'ဗဟန်း' })
+  expect(payloads(menu)).toContain('BUSSTOP:PIN')
+  const pin = await send(psid, { payload: 'BUSSTOP:PIN' })
+  expect(pin.attachment.payload.buttons[0].url).toContain(`/map/pin?session=${request.collected_fields_json.pin_session_id}`)
+  expect(pin.text).toBeUndefined()
+  if (manual) {
+    await send(psid, { payload: 'BUSSTOP:MANUAL' })
+    await send(psid, { text: 'Market' })
+  } else {
+    expect(payloads(menu)).toContain('BUSSTOP:stop-1')
+    await send(psid, { payload: 'BUSSTOP:stop-1' })
+  }
+  expect(request.collected_fields_json.pin_session_id).toBeUndefined()
+  expect(payloads(await send(psid, { text: '12 Main Street' }))).toContain('ADDR_OK')
+  await send(psid, { payload: 'ADDR_OK' })
+  await send(psid, { payload: 'CONFIRM_PAY' })
+  expect(tables.bookings[0]).toMatchObject(manual
+    ? { location_source: 'text_only', bus_stop_name: 'Market', location_lat: null, location_lng: null, bus_stop_id: null }
+    : { location_source: 'bus_stop', bus_stop_name: stop.name_my, location_lat: stop.lat, location_lng: stop.lng, bus_stop_id: stop.id })
+})
 
 async function startBooking(psid: string, duration: 3 | 8, date: string) {
   await send(psid, { text: 'Hello' })

@@ -30,6 +30,35 @@ export async function searchBusStops(branch: Branch, township: string, query: st
   return (data ?? []) as BusStop[]
 }
 
+export async function getBusStopById(id: string, branch: Branch, township: string): Promise<BusStop | null> {
+  const { supabaseAdmin } = await import('@/lib/supabase')
+  const { data, error } = await supabaseAdmin.from('bus_stops').select('*').eq('id', id).eq('branch', branch).eq('township', township).eq('is_active', true).maybeSingle()
+  if (error) throw new Error(error.message)
+  return data as BusStop | null
+}
+
+type Hint = Pick<BusStop, 'id' | 'name_my' | 'name_en' | 'township' | 'lat' | 'lng'>
+
+export async function nearestOsmStop(branch: Branch, lat: number, lng: number) {
+  const { supabaseRead } = await import('@/lib/supabase')
+  let nearest: (Hint & { distance_m: number }) | null = null
+  const rad = Math.PI / 180
+  // A branch can exceed the PostgREST row limit. Keep only the closest match.
+  for (let offset = 0; ; offset += 500) {
+    const { data, error } = await supabaseRead.from('bus_stops').select('id,name_my,name_en,township,lat,lng')
+      .eq('branch', branch).eq('source', 'osm').eq('is_active', true).order('id').range(offset, offset + 499)
+    if (error) throw new Error('Could not load stops')
+    for (const stop of data ?? []) {
+      const a = Math.sin((stop?.lat - lat) * rad / 2) ** 2 + Math.cos(lat * rad) * Math.cos(stop?.lat * rad)
+        * Math.sin((stop?.lng - lng) * rad / 2) ** 2
+      const distance_m = 12742000 * Math.asin(Math.sqrt(a))
+      if (!nearest || distance_m < nearest.distance_m) nearest = { ...stop, distance_m }
+    }
+    if ((data?.length ?? 0) < 500) break
+  }
+  return nearest && { ...nearest, distance_m: Math.round(nearest.distance_m) }
+}
+
 export function formatBusStopQuickReplyLabel(name: string): string {
   if (name.length <= 20) return name
   let label = ''
@@ -37,7 +66,4 @@ export function formatBusStopQuickReplyLabel(name: string): string {
   return label + '…'
 }
 
-export function buildOsmDirectionsUrl(lat: number, lng: number): { url: string; geo: string } {
-  if (!Number.isFinite(lat) || lat < -90 || lat > 90 || !Number.isFinite(lng) || lng < -180 || lng > 180) throw new RangeError('Invalid coordinates')
-  return { url: `https://www.openstreetmap.org/directions?to=${lat},${lng}`, geo: `geo:${lat},${lng}` }
-}
+export { buildOsmDirectionsUrl } from '@/lib/osm-directions'

@@ -7,6 +7,7 @@ import { verifyMessengerSignature } from '@/lib/messenger-signature'
 import {
   sendText,
   sendTextWithQuickReplies,
+  sendUrlButton,
   sendTypingIndicator,
   TEMPLATES,
 } from '@/lib/messenger'
@@ -36,6 +37,12 @@ import {
   SHIFT_TIMES,
   type PendingPayload,
 } from '@/lib/booking-engine'
+import { getBusStopById } from '@/lib/bus-stops'
+import {
+  ADDRESS_PROMPT, bookingArea, bookingLocation, clearLocation, MANUAL_PROMPT, MAP_PIN_LABEL,
+  mapPinUrl, messengerLocationReplies, prepareLocationPrompt, privateAddress, setLocation, STALE_CHOICE,
+} from '@/lib/location-prompt'
+import { looksLikeQuestion } from '@/lib/telegram-fallback'
 import { getNextSaturdayIso, getYangonDateOffsetIso, getYangonTodayIso } from '@/lib/date-helpers'
 
 async function liveSystemPrompt(): Promise<string> {
@@ -44,7 +51,6 @@ async function liveSystemPrompt(): Promise<string> {
 }
 
 const VERIFY_TOKEN = process.env.MESSENGER_VERIFY_TOKEN!
-const DEFAULT_BRANCH = 'yangon' as const
 const HISTORY_WINDOW = 10
 type MessengerShift = 'morning' | 'noon' | 'full_day'
 
@@ -301,6 +307,7 @@ interface ReplyResult {
   text: string
   quickReplies?: QuickReply[]
   relatedBookingId?: string
+  urlButton?: { title: string; url: string }
 }
 
 async function getOrCreateServiceRequest(psid: string, recipientId: string) {
@@ -698,7 +705,9 @@ async function handleEvent(event: MessengerEvent): Promise<void> {
   }
 
   try {
-    if (reply.quickReplies?.length) {
+    if (reply.urlButton) {
+      await sendUrlButton(psid, reply.text, reply.urlButton.title, reply.urlButton.url)
+    } else if (reply.quickReplies?.length) {
       await sendTextWithQuickReplies(psid, reply.text, reply.quickReplies)
     } else {
       await sendText(psid, reply.text)
@@ -758,6 +767,15 @@ async function handleEvent(event: MessengerEvent): Promise<void> {
 
 // ── Quick-reply payload router ────────────────────────────────────────────────
 
+async function saveLocationDraft(request: { id: string; updated_at: string }, fields: Record<string, unknown>) {
+  const { data, error } = await supabaseAdmin.from('service_requests')
+    .update({ collected_fields_json: fields, updated_at: new Date().toISOString() })
+    .eq('id', request.id).eq('updated_at', request.updated_at).eq('conversation_state', 'collecting')
+    .eq('is_bot_paused', false).select('id').maybeSingle()
+  if (error) throw new Error('Failed to save Messenger location')
+  return Boolean(data?.id)
+}
+
 async function handleQuickReplyPayload(
   psid: string,
   payload: string
@@ -789,6 +807,31 @@ async function handleQuickReplyPayload(
   if (payload === 'INTENT_STATUS') {
     const history = await loadConversationHistory(psid)
     return handleFreeText(psid, 'booking စစ်ချင်တယ်', history)
+  }
+
+  if (payload.startsWith('BUSSTOP:')) {
+    const serviceRequest = await getOrCreateServiceRequest(psid, '')
+    const fields = { ...((serviceRequest?.collected_fields_json ?? {}) as Record<string, unknown>) }
+    if (!serviceRequest?.id || serviceRequest?.booking_id || !fields.township || typeof fields.pin_session_id !== 'string') {
+      return { text: STALE_CHOICE }
+    }
+    const action = payload.slice('BUSSTOP:'.length)
+    if (action === 'PIN') {
+      const sessionId = fields.pin_session_id
+      if (Number(fields.pin_expires_at) <= Date.now()) return handleBookingIntent(psid, { intent: 'booking' }, [])
+      return { text: 'မြေပုံပေါ်မှာ ဝန်ဆောင်မှုပေးမည့်နေရာကို pin ချပြီး အတည်ပြုပေးပါရှင်။', urlButton: { title: MAP_PIN_LABEL, url: mapPinUrl(sessionId) } }
+    }
+    if (action === 'MANUAL') {
+      clearLocation(fields)
+      fields.awaiting_location_manual = true
+      return { text: await saveLocationDraft(serviceRequest, fields) ? MANUAL_PROMPT : STALE_CHOICE }
+    }
+    const { branch, township } = bookingArea(fields)
+    const stop = await getBusStopById(action, branch, township)
+    if (!stop) return { text: 'ဒီကားမှတ်တိုင်က မမှန်ကန်တော့ပါဘူးရှင်။ ပြန်ရွေးပေးပါနော်။' }
+    setLocation(fields, { source: 'bus_stop', stop })
+    if (!await saveLocationDraft(serviceRequest, fields)) return { text: STALE_CHOICE }
+    return handleBookingIntent(psid, { intent: 'booking' }, [])
   }
 
   if (payload === 'CANCEL_BOOKING') {
@@ -930,6 +973,7 @@ async function handleQuickReplyPayload(
     const serviceRequest = await getOrCreateServiceRequest(psid, '')
     const existingFields = (serviceRequest?.collected_fields_json ?? {}) as Record<string, unknown>
     const { township, bus_stop, address, addr_confirmed, ...rest } = existingFields
+    clearLocation(rest)
     if (serviceRequest?.id) {
       await supabaseAdmin.from('service_requests').update({ collected_fields_json: rest, updated_at: new Date().toISOString() }).eq('id', serviceRequest.id)
     }
@@ -1055,6 +1099,7 @@ async function handleQuickReplyPayload(
     }
     if (payload === 'EDIT_ADDR') {
       const { township, bus_stop, address, addr_confirmed, ...rest } = existingFields
+      clearLocation(rest)
       if (serviceRequest?.id) { await supabaseAdmin.from('service_requests').update({ collected_fields_json: rest, updated_at: new Date().toISOString() }).eq('id', serviceRequest.id) }
       return { text: 'မြို့နယ်၊ အနီးဆုံးကားမှတ်တိုင်နဲ့ လိပ်စာ ပြောပြပေးပါ\nဥပမာ: ဗဟန်း၊ ရွှေတိဂုံဘုရားမှတ်တိုင်၊ အမှတ်(၁၂) ဗိုလ်ချုပ်လမ်း' }
     }
@@ -1080,6 +1125,7 @@ async function handleQuickReplyPayload(
     const teamSize = typeof fields?.team_size === 'number' ? Number(fields.team_size) : 1
     const addonPrice = typeof fields?.addon_price === 'number' ? Number(fields.addon_price) : 0
 
+    if (fields.pin_session_id || fields.awaiting_location_manual) return { text: MANUAL_PROMPT }
     if (!serviceType || !date || !township) {
       return { text: TEMPLATES.humanHandoff }
     }
@@ -1098,6 +1144,7 @@ async function handleQuickReplyPayload(
       holidayFee: priceBreakdown.holidayFee, addonsTotal: addonPrice,
       discount: priceBreakdown.discount, totalPrice: priceBreakdown.totalPrice,
       packageId: pkg?.id ?? 'none', sessionLabel: priceBreakdown.sessionLabel ?? 'none',
+      ...bookingLocation(fields),
     }
 
     const addonTypeRaw =
@@ -1128,7 +1175,7 @@ async function handleQuickReplyPayload(
       })
     }
 
-    const booking = await createBooking(customer.id, DEFAULT_BRANCH, pendingPayload, addonIds)
+    const booking = await createBooking(customer.id, bookingArea(fields).branch, pendingPayload, addonIds)
 
     if (pkg?.id) {
       const nextUsed = Math.min((pkg.used_sessions ?? 0) + 1, pkg.total_sessions ?? 0)
@@ -1159,6 +1206,20 @@ async function handleFreeText(
   serviceRequest?: any
 ): Promise<ReplyResult> {
   const serviceRequestCtx = serviceRequest ?? (await getOrCreateServiceRequest(psid, ''))
+  const draft = { ...(serviceRequestCtx?.collected_fields_json ?? {}) }
+  if ((draft.awaiting_location_manual || draft.pin_session_id) && !looksLikeQuestion(text)) {
+    if (privateAddress(text)) return { text: MANUAL_PROMPT }
+    setLocation(draft, { source: 'text_only', name: text })
+    if (!await saveLocationDraft(serviceRequestCtx, draft)) return { text: STALE_CHOICE }
+    return handleBookingIntent(psid, { intent: 'booking' }, history)
+  }
+
+  if (draft.awaiting_street_address && !looksLikeQuestion(text)) {
+    draft.address = text
+    delete draft.awaiting_street_address
+    if (!await saveLocationDraft(serviceRequestCtx, draft)) return { text: STALE_CHOICE }
+    return handleBookingIntent(psid, { intent: 'booking' }, history)
+  }
 
   // ── AI-FIRST: Let AI extract intent + all fields from any message ──────────
   const intent = await extractBookingIntentFromHistory(history, text)
@@ -1170,8 +1231,16 @@ async function handleFreeText(
     if (intent.service_type) newFields.service_type = intent.service_type
     if (intent.date) newFields.date = intent.date
     if (intent.shift) newFields.shift = intent.shift
-    if (intent.township) newFields.township = intent.township
-    if (intent.bus_stop) newFields.bus_stop = intent.bus_stop
+    if (intent.township) {
+      if (existingFields.township && bookingArea(existingFields).township !== bookingArea(intent).township) {
+        clearLocation(existingFields)
+        delete existingFields.address
+      }
+      newFields.township = intent.township
+    }
+    if (intent.bus_stop && !privateAddress(intent.bus_stop) && !existingFields.location_source && intent.intent === 'booking') {
+      setLocation(existingFields, { source: 'text_only', name: intent.bus_stop })
+    }
     if (intent.address) newFields.address = intent.address
     if (intent.team_size) newFields.team_size = intent.team_size
     if (intent.customer_name) newFields.customer_name = intent.customer_name
@@ -1179,7 +1248,7 @@ async function handleFreeText(
 
     const mergedFields = { ...existingFields, ...newFields }
 
-    await supabaseAdmin
+    const { error: draftError } = await supabaseAdmin
       .from('service_requests')
       .update({
         collected_fields_json: mergedFields,
@@ -1187,6 +1256,7 @@ async function handleFreeText(
         updated_at: new Date().toISOString(),
       })
       .eq('id', serviceRequestCtx.id)
+    if (draftError) throw new Error('Failed to save Messenger draft')
 
     // Update customer record if AI extracted name/phone
     if (intent.customer_name || intent.phone) {
@@ -1326,6 +1396,7 @@ async function handleRebookIntent(psid: string, history: ChatMessage[]): Promise
   const serviceRequest = await getOrCreateServiceRequest(psid, '')
   if (serviceRequest?.id) {
     const existing = (serviceRequest?.collected_fields_json ?? {}) as Record<string, unknown>
+    clearLocation(existing)
     await supabaseAdmin.from('service_requests').update({
       collected_fields_json: { ...existing, service_type: serviceType ?? '', team_size: teamSize, township, bus_stop: busStop, address, addr_confirmed: true, date_confirmed: false },
       updated_at: new Date().toISOString(),
@@ -1358,8 +1429,20 @@ async function handleBookingIntent(
   const is8hrService = effectiveServiceType.toLowerCase().includes('8hr')
   let effectiveShift = is8hrService ? 'full_day' : (intent.shift ?? parseStoredShift(existingFields?.shift))
   const effectiveTownship = intent.township ?? (typeof existingFields?.township === 'string' ? String(existingFields?.township) : '')
-  const effectiveBusStop = intent.bus_stop ?? (typeof existingFields?.bus_stop === 'string' ? String(existingFields?.bus_stop) : '')
+  const effectiveBusStop = typeof existingFields?.bus_stop === 'string' ? existingFields.bus_stop : ''
   const effectiveAddress = intent.address ?? (typeof existingFields?.address === 'string' ? String(existingFields?.address) : '')
+  if (effectiveTownship && !effectiveBusStop && !existingFields.location_source) {
+    if (existingFields.awaiting_location_manual) return { text: MANUAL_PROMPT }
+    existingFields.township = effectiveTownship
+    const prompt = await prepareLocationPrompt(existingFields)
+    if (!serviceRequest?.id || !await saveLocationDraft(serviceRequest, existingFields)) return { text: STALE_CHOICE }
+    return { text: prompt.text, quickReplies: messengerLocationReplies(prompt.stops) }
+  }
+  if (effectiveTownship && existingFields.location_source && !effectiveAddress) {
+    existingFields.awaiting_street_address = true
+    if (!serviceRequest?.id || !await saveLocationDraft(serviceRequest, existingFields)) return { text: STALE_CHOICE }
+    return { text: ADDRESS_PROMPT }
+  }
   const customer = await getOrCreateCustomer(psid)
   const hasRealName = !!customer?.name && customer?.name !== 'Messenger Customer'
   const hasRealPhone = !!customer?.phone && !customer?.phone?.startsWith('FB-')
@@ -1454,11 +1537,13 @@ async function handleBookingIntent(
 
   // Address
   if (!effectiveTownship) {
-    return { text: 'မြို့နယ်၊ အနီးဆုံးကားမှတ်တိုင်နဲ့ လိပ်စာ ပြောပြပေးပါရှင်\nဥပမာ: ဗဟန်း၊ ရွှေတိဂုံဘုရားမှတ်တိုင်၊ အမှတ်(၁၂) ဗိုလ်ချုပ်လမ်း' }
+    return { text: 'ဘယ်မြို့နယ်မှာ ဝန်ဆောင်မှုယူမလဲရှင်။' }
   }
 
+  if (!effectiveAddress) return { text: ADDRESS_PROMPT }
+
   if (!isAddrConfirmed) {
-    const addressSummary = [effectiveAddress, effectiveTownship, effectiveBusStop]
+    const addressSummary = [effectiveAddress, effectiveTownship, effectiveBusStop || 'မြေပုံ Pin']
       .map((value) => value.trim())
       .filter(Boolean)
       .join('၊ ')
@@ -1528,7 +1613,7 @@ async function handleBookingIntent(
 
   const cardText = await buildConfirmCardText({
     name: customerName, service: service.name, teamSize, date: dateLabel,
-    shift: shiftLabel, township, busStop: String(effectiveBusStop ?? ''),
+    shift: shiftLabel, township, busStop: effectiveBusStop || 'မြေပုံ Pin',
     address: String(effectiveAddress ?? ''), servicePrice: priceBreakdown.basePrice,
     urgentFee: priceBreakdown.urgentFee, holidayFee: priceBreakdown.holidayFee,
     addonsTotal: priceBreakdown.addonsTotal, total: priceBreakdown.totalPrice,

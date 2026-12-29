@@ -537,6 +537,10 @@ export async function resolveComplaintAction(payload: {
 
 export type BookingDetailRow = SlipPreview & {
   telegram_payment_method?: string | null
+  bus_stop_name: string | null
+  location_source: string | null
+  location_lat: number | null
+  location_lng: number | null
   id: string
   booking_number: string
   customer_id: string
@@ -625,6 +629,7 @@ export async function getBookingByIdAction(id: string): Promise<BookingDetailRow
         customer_sms_sent, customer_sms_sent_at, customer_sms_sent_by,
         feedback_link_token, feedback_received_at, feedback_link_sent_at, package_id, special_notes,
         cancelled_at, cancelled_by, created_at, updated_at, payment_slip_path, telegram_payment_method,
+        bus_stop_name, location_source, location_lat, location_lng,
         customer:customers(id, name, phone, township, address),
         requests:service_requests(address:collected_fields_json->>address,township:collected_fields_json->>township,bus_stop:collected_fields_json->>bus_stop),
         service:services(id, name, duration_hours, tier),
