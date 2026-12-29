@@ -52,6 +52,7 @@ class Query {
   insert(values: Row | Row[]) { this.operation = 'insert'; this.values = values; return this }
   update(values: Row) { this.operation = 'update'; this.values = values; return this }
   eq(key: string, value: any) { this.predicates.push(r => r[key] === value); return this }
+  is(key: string, value: null) { this.predicates.push(r => (r[key] ?? null) === value); return this }
   in(key: string, values: any[]) { this.predicates.push(r => values.includes(r[key])); return this }
   not(key: string, op: string, value: string) {
     if (op !== 'in') throw new Error(`Unsupported not operation: ${op}`)
@@ -181,6 +182,92 @@ function validateReplies() {
 }
 
 test.afterEach(() => validateReplies())
+
+function expectRecovery(reply: Row) {
+  expect(payloads(reply)).toEqual(['BOOKING:RESUME', 'BOOKING:RESTART'])
+  expect(reply.quick_replies.map((b: Row) => b.title)).toEqual(['▶️ ဆက်လုပ်မယ်', '🔄 အစကနေ ပြန်စမယ်'])
+  expect(reply.quick_replies.map((b: Row) => b.title.length)).toEqual([13, 17])
+}
+
+test('fresh greeting, side inquiry and off-topic text preserve the exact draft; Resume and Restart', async () => {
+  const psid = 'recovery'
+  await send(psid, { text: 'Hi' })
+  const request = tables.service_requests[0]
+  const draft = { service_type: '3hr standard', date: '2026-05-05', customer_name: 'Su', phone: '09123456789', date_confirmed: false }
+  request.collected_fields_json = structuredClone(draft)
+  request.updated_at = new Date(Date.now() - 86400000).toISOString()
+  for (const text of ['Hi', 'မင်္ဂလာပါ', 'ဟိုင်း', 'Hello!', 'ဟယ်လို']) {
+    const reply = await send(psid, { text })
+    expectRecovery(reply)
+    expect(reply.text).toContain('2026-05-05')
+  }
+  expect(chatCalls).toBe(0)
+  setIntent({ intent: 'inquiry', service_type: '8hr vip', date: '2026-05-10', phone: '09999999999' })
+  const prices = await send(psid, { text: 'ဈေးနှုန်းဘယ်လောက်လဲ' })
+  expect(prices.text).toContain('50,000')
+  expectRecovery(prices)
+  const question = await send(psid, { text: 'Do you bring cleaning supplies?' })
+  expect(question.text).toMatch(/^AI fallback reply/)
+  expectRecovery(question)
+  setIntent({ intent: 'other', customer_name: 'Guess' })
+  expectRecovery(await send(psid, { text: 'Tell me a joke' }))
+  expect(request.collected_fields_json).toEqual(draft)
+  expect(payloads(await send(psid, { payload: 'BOOKING:RESUME' }))).toEqual(['DATE_OK', 'DATE_REDO'])
+  await send(psid, { text: 'Hey' })
+  expect(payloads(await send(psid, { payload: 'BOOKING:RESTART' }))).toContain('SELECT_SERVICE|3hr vip')
+  expect(request.collected_fields_json).toEqual({})
+  expect(request.original_extracted_json).toBeNull()
+  await send(psid, { payload: 'SELECT_SERVICE|3hr vip' })
+  expect(request.collected_fields_json).toEqual({ service_type: '3hr vip', team_size: 1 })
+})
+
+test('stale draft expires before customer attachment or stale button dispatch', async () => {
+  for (const input of [{ text: 'Hi' }, { payload: 'BOOKING:RESUME' }, { payload: 'CONFIRM_PAY' }]) {
+    const psid = `stale-${sequence}`
+    await send(psid, { text: 'Hello' })
+    const request = tables.service_requests.at(-1)!
+    seedReturning(psid)
+    request.updated_at = new Date(Date.now() - 86400001).toISOString()
+    request.collected_fields_json = { service_type: '3hr vip', date: '2026-05-05', pin_session_id: 'expired', township: 'Bahan' }
+    const reply = await send(psid, input)
+    expect(payloads(reply)).toContain('INTENT_CLEANING')
+    expect(payloads(reply)).not.toContain('BOOKING:RESUME')
+    expect(request.collected_fields_json).toEqual({})
+    expect(tables.bookings).toHaveLength(1) // only the existing booking
+  }
+})
+
+for (const edit of ['ကားမှတ်တိုင်ပြင်ချင်တာပါ', 'BOOKING:EDIT_LOCATION', 'change location']) {
+  test(`Messenger confirmation: ${edit}, Resume picker, select new stop and Resume card`, async () => {
+    const psid = 'edit'
+    const card = await startBooking(psid, 3, '2026-05-05')
+    expect(card.text).toContain('🚏 ကားမှတ်တိုင်: Pagoda')
+    const request = tables.service_requests[0]
+    const stop = { id: 'new-stop', name_my: 'ဈေးကွေ့', township: 'Bahan', branch: 'yangon', source: 'osm',
+      is_active: true, is_featured: true, lat: 16.82, lng: 96.16 }
+    tables.bus_stops = [stop]
+    Object.assign(request.collected_fields_json, { bus_stop_id: 'old', location_source: 'bus_stop', location_lat: 16.8, location_lng: 96.1 })
+    expect(payloads(await send(psid, { payload: 'EDIT_BOOKING' }))).toContain('BOOKING:EDIT_LOCATION')
+    const picker = await send(psid, edit.startsWith('BOOKING:') ? { payload: edit } : { text: edit })
+    expect(payloads(picker)).toEqual(['BUSSTOP:new-stop', 'BUSSTOP:PIN', 'BUSSTOP:MANUAL'])
+    const fields = structuredClone(request.collected_fields_json)
+    for (const key of ['bus_stop', 'bus_stop_name', 'bus_stop_id', 'location_source', 'location_lat', 'location_lng']) expect(fields[key]).toBeUndefined()
+    expect(fields.pin_session_id).toBeTruthy()
+    expect(fields.address).toBe('12 Main Street')
+    expectRecovery(await send(psid, { text: 'မင်္ဂလာပါ' }))
+    expect(request.collected_fields_json).toEqual(fields)
+    expect(payloads(await send(psid, { payload: 'BOOKING:RESUME' }))).toEqual(payloads(picker))
+    const pin = await send(psid, { payload: 'BUSSTOP:PIN' })
+    expect(pin.attachment.payload.buttons[0].url).toContain(`/map/pin?session=${request.collected_fields_json.pin_session_id}`)
+    expect(payloads(await send(psid, { payload: 'BUSSTOP:new-stop' }))).toContain('ADDR_OK')
+    await send(psid, { payload: 'ADDR_OK' })
+    expectRecovery(await send(psid, { text: 'Hi' }))
+    const resumed = await send(psid, { payload: 'BOOKING:RESUME' })
+    expect(resumed.text).toContain(`🚏 ကားမှတ်တိုင်: ${stop.name_my}`)
+    expect(resumed.text).not.toContain('Pagoda')
+    expect(payloads(resumed)).toContain('CONFIRM_PAY')
+  })
+}
 
 for (const manual of [false, true]) test(`location menu, map URL and ${manual ? 'manual landmark' : 'featured stop'} reach booking`, async () => {
   const psid = 'location-user'

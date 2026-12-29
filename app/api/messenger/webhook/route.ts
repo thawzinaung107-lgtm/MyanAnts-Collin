@@ -42,7 +42,11 @@ import {
   ADDRESS_PROMPT, bookingArea, bookingLocation, clearLocation, MANUAL_PROMPT, MAP_PIN_LABEL,
   mapPinUrl, messengerLocationReplies, prepareLocationPrompt, privateAddress, setLocation, STALE_CHOICE,
 } from '@/lib/location-prompt'
-import { looksLikeQuestion } from '@/lib/telegram-fallback'
+import { deterministicAnswerFor, looksLikeQuestion, matchTypedDate } from '@/lib/telegram-fallback'
+import {
+  draftHistory, EDIT_LOCATION, expiredDraft, historyStart, isBookingFAQ, isChatter, isPriceInquiry,
+  recoveryActions, recoveryText, RESTART, RESUME, wantsLocationEdit,
+} from '@/lib/booking-recovery'
 import { getNextSaturdayIso, getYangonDateOffsetIso, getYangonTodayIso } from '@/lib/date-helpers'
 
 async function liveSystemPrompt(): Promise<string> {
@@ -311,7 +315,7 @@ interface ReplyResult {
 }
 
 async function getOrCreateServiceRequest(psid: string, recipientId: string) {
-  const { data: existing } = await supabaseAdmin
+  const { data: existing, error: lookupError } = await supabaseAdmin
     .from('service_requests')
     .select('*')
     .eq('source_channel', 'messenger')
@@ -321,8 +325,10 @@ async function getOrCreateServiceRequest(psid: string, recipientId: string) {
     .limit(1)
     .maybeSingle()
 
+  if (lookupError) throw new Error('Failed to load Messenger request')
   if (existing) {
-    if (existing?.customer_id) return existing
+    // Attaching a customer writes updated_at. Check expiry against the untouched row.
+    if (existing?.customer_id || existing?.is_bot_paused || expiredDraft(existing?.updated_at)) return existing
     const customerId = await findCustomerIdByPsid(psid)
     if (!customerId) return existing
 
@@ -477,7 +483,8 @@ async function buildConfirmCardText(input: {
     `👤 ${input.name}`,
     `📋 ${input.service} x ${input.teamSize} ယောက်`,
     `📅 ${input.date} | ${input.shift}`,
-    `📍 လိပ်စာ: ${input.address}, ${input.township}, ${input.busStop}`,
+    `🏠 လိပ်စာ: ${input.address}၊ ${input.township}`,
+    input.busStop ? `🚏 ကားမှတ်တိုင်: ${input.busStop}` : '📍 မြေပုံ Pin မှတ်သားပြီး',
     '───────────',
     'ပစ္စည်း ငှါးမယ်လား?',
     '───────────',
@@ -569,7 +576,7 @@ async function handleEvent(event: MessengerEvent): Promise<void> {
     direction: 'inbound',
     sender_id: psid,
     recipient_id: event.recipient.id,
-    message_text: incomingText || quickReplyPayload || null,
+    message_text: quickReplyPayload === RESTART ? RESTART : incomingText || quickReplyPayload || null,
     message_type: quickReplyPayload ? 'quick_reply' : 'text',
     related_booking_id: null,
   })
@@ -589,6 +596,13 @@ async function handleEvent(event: MessengerEvent): Promise<void> {
     await sendText(psid, reply)
     await logMessage({ channel: 'messenger', direction: 'outbound', sender_id: event.recipient.id, recipient_id: psid, message_text: reply, message_type: 'text', related_booking_id: null })
     return
+  }
+
+  if (hasMessengerDraft(serviceRequest) &&
+      expiredDraft(serviceRequest?.updated_at) && (serviceRequest?.ai_reply_count ?? 0) < 20) {
+    if (!await saveMessengerDraft(serviceRequest, {}, true)) return
+    serviceRequest.conversation_state = 'new'
+    serviceRequest.collected_fields_json = {}
   }
 
   // First interaction greeting (PSID-based)
@@ -684,8 +698,27 @@ async function handleEvent(event: MessengerEvent): Promise<void> {
   let reply: ReplyResult = { text: TEMPLATES.humanHandoff }
 
   try {
-    if (quickReplyPayload) {
+    const draft = serviceRequest?.collected_fields_json ?? {}
+    const active = hasMessengerDraft(serviceRequest)
+    if (quickReplyPayload === RESTART || quickReplyPayload === RESUME || quickReplyPayload === EDIT_LOCATION) {
+      if (!active) reply = { text: STALE_CHOICE }
+      else if (quickReplyPayload === RESTART) {
+        reply = await saveMessengerDraft(serviceRequest, {}, true) ? await handleQuickReplyPayload(psid, 'INTENT_CLEANING') : { text: STALE_CHOICE }
+      } else if (quickReplyPayload === EDIT_LOCATION) {
+        reply = await editMessengerLocation(serviceRequest)
+      } else {
+        reply = await resumeMessengerDraft(psid, draft)
+      }
+    } else if (active && quickReplyPayload === 'INTENT_INQUIRY') {
+      reply = messengerRecovery(draft, (await handleInquiryIntent()).text)
+    } else if (quickReplyPayload) {
       reply = await handleQuickReplyPayload(psid, quickReplyPayload)
+    } else if (active && isChatter(incomingText)) {
+      reply = messengerRecovery(draft)
+    } else if (active && draft.addr_confirmed && wantsLocationEdit(incomingText)) {
+      reply = await editMessengerLocation(serviceRequest)
+    } else if (active && draft.addr_confirmed && /^(ပြင်ချင်ပါတယ်|ပြင်ချင်တယ်|edit)$/i.test(incomingText.trim())) {
+      reply = await handleQuickReplyPayload(psid, 'EDIT_BOOKING')
     } else if (incomingText.trim()) {
       const history = await loadConversationHistory(psid)
       reply = await handleFreeText(psid, incomingText.trim(), history, serviceRequest)
@@ -767,12 +800,43 @@ async function handleEvent(event: MessengerEvent): Promise<void> {
 
 // ── Quick-reply payload router ────────────────────────────────────────────────
 
-async function saveLocationDraft(request: { id: string; updated_at: string }, fields: Record<string, unknown>) {
+type MessengerRequest = NonNullable<Awaited<ReturnType<typeof getOrCreateServiceRequest>>>
+
+function messengerRecovery(fields: Record<string, unknown>, answer?: string): ReplyResult {
+  return { text: recoveryText(fields, answer), quickReplies: recoveryActions.map(action => ({ content_type: 'text', ...action })) }
+}
+
+function hasMessengerDraft(request: MessengerRequest | null) {
+  return request?.conversation_state === 'collecting' && !request?.booking_id &&
+    Object.keys(request?.collected_fields_json ?? {}).length > 0
+}
+
+async function resumeMessengerDraft(psid: string, fields: Record<string, unknown>): Promise<ReplyResult> {
+  if (!fields.service_type && fields.team_size && !fields.pin_session_id && !fields.awaiting_location_manual) {
+    return { text: 'ဝန်ဆောင်မှု ရွေးပေးပါရှင်။', quickReplies: await buildServiceQuickReplies(Number(fields.team_size)) }
+  }
+  return handleBookingIntent(psid, { intent: 'booking' }, [])
+}
+
+async function editMessengerLocation(request: MessengerRequest): Promise<ReplyResult> {
+  const fields = { ...request?.collected_fields_json }
+  if (!fields.township || !fields.addr_confirmed) return { text: STALE_CHOICE }
+  clearLocation(fields)
+  return showMessengerLocation(request, fields)
+}
+
+async function showMessengerLocation(request: MessengerRequest, fields: Record<string, unknown>): Promise<ReplyResult> {
+  const prompt = await prepareLocationPrompt(fields)
+  if (!await saveMessengerDraft(request, fields)) return { text: STALE_CHOICE }
+  return { text: prompt.text, quickReplies: messengerLocationReplies(prompt.stops) }
+}
+
+async function saveMessengerDraft(request: MessengerRequest, fields: Record<string, unknown>, reset = false) {
   const { data, error } = await supabaseAdmin.from('service_requests')
-    .update({ collected_fields_json: fields, updated_at: new Date().toISOString() })
-    .eq('id', request.id).eq('updated_at', request.updated_at).eq('conversation_state', 'collecting')
-    .eq('is_bot_paused', false).select('id').maybeSingle()
-  if (error) throw new Error('Failed to save Messenger location')
+    .update({ collected_fields_json: fields, ...(reset && { original_extracted_json: null }), updated_at: new Date().toISOString() })
+    .eq('id', request?.id).eq('updated_at', request?.updated_at).eq('conversation_state', 'collecting')
+    .eq('is_bot_paused', false).is('booking_id', null).select('id').maybeSingle()
+  if (error) throw new Error('Failed to save Messenger draft')
   return Boolean(data?.id)
 }
 
@@ -783,7 +847,7 @@ async function handleQuickReplyPayload(
 
   if (payload === 'INTENT_CLEANING') {
     return {
-      text: 'ဘယ်ဝန်ဆောင်မှု လိုချင်ပါသလဲ?',
+      text: 'ဘယ်ဝန်ဆောင်မှု ရွေးချင်ပါသလဲရှင်။',
       quickReplies: [
         ...(await buildServiceQuickReplies(1)),
         { content_type: 'text' as const, title: '2 ယောက်နဲ့အထက်', payload: 'TEAM_MULTI' },
@@ -824,13 +888,13 @@ async function handleQuickReplyPayload(
     if (action === 'MANUAL') {
       clearLocation(fields)
       fields.awaiting_location_manual = true
-      return { text: await saveLocationDraft(serviceRequest, fields) ? MANUAL_PROMPT : STALE_CHOICE }
+      return { text: await saveMessengerDraft(serviceRequest, fields) ? MANUAL_PROMPT : STALE_CHOICE }
     }
     const { branch, township } = bookingArea(fields)
     const stop = await getBusStopById(action, branch, township)
     if (!stop) return { text: 'ဒီကားမှတ်တိုင်က မမှန်ကန်တော့ပါဘူးရှင်။ ပြန်ရွေးပေးပါနော်။' }
     setLocation(fields, { source: 'bus_stop', stop })
-    if (!await saveLocationDraft(serviceRequest, fields)) return { text: STALE_CHOICE }
+    if (!await saveMessengerDraft(serviceRequest, fields)) return { text: STALE_CHOICE }
     return handleBookingIntent(psid, { intent: 'booking' }, [])
   }
 
@@ -1072,11 +1136,12 @@ async function handleQuickReplyPayload(
 
   if (payload === 'EDIT_BOOKING') {
     return {
-      text: 'ဘာပြင်ချင်ပါသလဲ?',
+      text: 'ဘာကို ပြင်ချင်ပါသလဲရှင်။ ရွေးပေးပါ ဒါမှမဟုတ် ရိုက်ပို့ပေးပါနော်။',
       quickReplies: [
         { content_type: 'text', title: 'ရက်ပြင်', payload: 'EDIT_DATE' },
         { content_type: 'text', title: 'Shift ပြင်', payload: 'EDIT_SHIFT' },
         { content_type: 'text', title: 'လိပ်စာပြင်', payload: 'EDIT_ADDR' },
+        { content_type: 'text', title: '📍 မှတ်တိုင်ပြင်မယ်', payload: EDIT_LOCATION },
         { content_type: 'text', title: 'Service ပြင်', payload: 'EDIT_SVC' },
       ],
     }
@@ -1120,7 +1185,7 @@ async function handleQuickReplyPayload(
       ? 'full_day'
       : (parseStoredShift(fields?.shift) ?? 'morning')
     const township = typeof fields?.township === 'string' ? fields.township : ''
-    const busStop = typeof fields?.bus_stop === 'string' ? fields.bus_stop : ''
+    const busStop = bookingLocation(fields).busStopName ?? ''
     const address = typeof fields?.address === 'string' ? fields.address : ''
     const teamSize = typeof fields?.team_size === 'number' ? Number(fields.team_size) : 1
     const addonPrice = typeof fields?.addon_price === 'number' ? Number(fields.addon_price) : 0
@@ -1207,22 +1272,39 @@ async function handleFreeText(
 ): Promise<ReplyResult> {
   const serviceRequestCtx = serviceRequest ?? (await getOrCreateServiceRequest(psid, ''))
   const draft = { ...(serviceRequestCtx?.collected_fields_json ?? {}) }
-  if ((draft.awaiting_location_manual || draft.pin_session_id) && !looksLikeQuestion(text)) {
+  const active = hasMessengerDraft(serviceRequestCtx)
+  const question = looksLikeQuestion(text) || isBookingFAQ(text)
+  if ((draft.awaiting_location_manual || draft.pin_session_id) && !question) {
     if (privateAddress(text)) return { text: MANUAL_PROMPT }
     setLocation(draft, { source: 'text_only', name: text })
-    if (!await saveLocationDraft(serviceRequestCtx, draft)) return { text: STALE_CHOICE }
+    if (!await saveMessengerDraft(serviceRequestCtx, draft)) return { text: STALE_CHOICE }
     return handleBookingIntent(psid, { intent: 'booking' }, history)
   }
 
-  if (draft.awaiting_street_address && !looksLikeQuestion(text)) {
+  if (draft.awaiting_street_address && !question) {
     draft.address = text
     delete draft.awaiting_street_address
-    if (!await saveLocationDraft(serviceRequestCtx, draft)) return { text: STALE_CHOICE }
+    if (!await saveMessengerDraft(serviceRequestCtx, draft)) return { text: STALE_CHOICE }
     return handleBookingIntent(psid, { intent: 'booking' }, history)
   }
 
   // ── AI-FIRST: Let AI extract intent + all fields from any message ──────────
-  const intent = await extractBookingIntentFromHistory(history, text)
+  const intent = await extractBookingIntentFromHistory(history, text).catch(error => {
+    if (!active || !question) throw error
+    return null
+  })
+
+  // A side inquiry can contain service names, addresses or dates. Never merge those guesses.
+  if (active && (!intent || intent.intent === 'inquiry' || intent.intent === 'other' ||
+      (intent.intent === 'booking' && question && (isBookingFAQ(text) || !matchTypedDate(text))))) {
+    if (isPriceInquiry(text)) return messengerRecovery(draft, (await handleInquiryIntent()).text)
+    try {
+      const answer = await chat([...history, { role: 'user', content: text }], await liveSystemPrompt())
+      return messengerRecovery(draft, answer)
+    } catch {
+      return messengerRecovery(draft, deterministicAnswerFor(text))
+    }
+  }
 
   // Merge AI-extracted fields into collected_fields_json
   if (serviceRequestCtx?.id && intent) {
@@ -1248,15 +1330,17 @@ async function handleFreeText(
 
     const mergedFields = { ...existingFields, ...newFields }
 
-    const { error: draftError } = await supabaseAdmin
+    const { data: saved, error: draftError } = await supabaseAdmin
       .from('service_requests')
       .update({
         collected_fields_json: mergedFields,
         original_extracted_json: serviceRequestCtx.original_extracted_json ?? intent,
         updated_at: new Date().toISOString(),
       })
-      .eq('id', serviceRequestCtx.id)
+      .eq('id', serviceRequestCtx?.id).eq('updated_at', serviceRequestCtx?.updated_at)
+      .eq('is_bot_paused', false).is('booking_id', null).eq('conversation_state', 'collecting').select('id').maybeSingle()
     if (draftError) throw new Error('Failed to save Messenger draft')
+    if (!saved?.id) return { text: STALE_CHOICE }
 
     // Update customer record if AI extracted name/phone
     if (intent.customer_name || intent.phone) {
@@ -1429,18 +1513,16 @@ async function handleBookingIntent(
   const is8hrService = effectiveServiceType.toLowerCase().includes('8hr')
   let effectiveShift = is8hrService ? 'full_day' : (intent.shift ?? parseStoredShift(existingFields?.shift))
   const effectiveTownship = intent.township ?? (typeof existingFields?.township === 'string' ? String(existingFields?.township) : '')
-  const effectiveBusStop = typeof existingFields?.bus_stop === 'string' ? existingFields.bus_stop : ''
+  const effectiveBusStop = bookingLocation(existingFields).busStopName ?? ''
   const effectiveAddress = intent.address ?? (typeof existingFields?.address === 'string' ? String(existingFields?.address) : '')
   if (effectiveTownship && !effectiveBusStop && !existingFields.location_source) {
     if (existingFields.awaiting_location_manual) return { text: MANUAL_PROMPT }
     existingFields.township = effectiveTownship
-    const prompt = await prepareLocationPrompt(existingFields)
-    if (!serviceRequest?.id || !await saveLocationDraft(serviceRequest, existingFields)) return { text: STALE_CHOICE }
-    return { text: prompt.text, quickReplies: messengerLocationReplies(prompt.stops) }
+    return serviceRequest?.id ? showMessengerLocation(serviceRequest, existingFields) : { text: STALE_CHOICE }
   }
   if (effectiveTownship && existingFields.location_source && !effectiveAddress) {
     existingFields.awaiting_street_address = true
-    if (!serviceRequest?.id || !await saveLocationDraft(serviceRequest, existingFields)) return { text: STALE_CHOICE }
+    if (!serviceRequest?.id || !await saveMessengerDraft(serviceRequest, existingFields)) return { text: STALE_CHOICE }
     return { text: ADDRESS_PROMPT }
   }
   const customer = await getOrCreateCustomer(psid)
@@ -1613,7 +1695,7 @@ async function handleBookingIntent(
 
   const cardText = await buildConfirmCardText({
     name: customerName, service: service.name, teamSize, date: dateLabel,
-    shift: shiftLabel, township, busStop: effectiveBusStop || 'မြေပုံ Pin',
+    shift: shiftLabel, township, busStop: effectiveBusStop,
     address: String(effectiveAddress ?? ''), servicePrice: priceBreakdown.basePrice,
     urgentFee: priceBreakdown.urgentFee, holidayFee: priceBreakdown.holidayFee,
     addonsTotal: priceBreakdown.addonsTotal, total: priceBreakdown.totalPrice,
@@ -1638,7 +1720,7 @@ async function handleBookingIntent(
   const actionButtons: QuickReply[] = [
     { content_type: 'text', title: 'အတည်ပြု + ငွေချေမယ်', payload: 'CONFIRM_PAY' },
     { content_type: 'text', title: 'ပယ်ဖျက်', payload: 'CANCEL_BOOKING' },
-    { content_type: 'text', title: 'ပြင်ချင်တယ်', payload: 'EDIT_BOOKING' },
+    { content_type: 'text', title: 'ပြင်ချင်ပါတယ်', payload: 'EDIT_BOOKING' },
   ]
 
   if (addonLocked) {
@@ -1718,19 +1800,20 @@ async function handleComplaintIntent(psid: string, userMessage: string): Promise
 // ── Conversation history ──────────────────────────────────────────────────────
 
 async function loadConversationHistory(psid: string): Promise<ChatMessage[]> {
-  const { data: messages } = await supabaseAdmin
+  const { data: messages, error } = await supabaseAdmin
     .from('message_log')
     .select('direction, message_text')
     .or(`sender_id.eq.${psid},recipient_id.eq.${psid}`)
     .eq('channel', 'messenger')
+    .gte('created_at', historyStart())
     .order('created_at', { ascending: false })
     .limit(HISTORY_WINDOW)
 
-  if (!messages?.length) return []
-  return messages.reverse().filter((m) => m.message_text).map((m) => ({
-    role: m.direction === 'inbound' ? 'user' : 'assistant',
-    content: m.message_text!,
-  }))
+  if (error || !messages?.length) return []
+  return draftHistory(messages.reverse().filter((m) => m?.message_text).map((m) => ({
+    role: m?.direction === 'inbound' ? 'user' : 'assistant',
+    content: m?.message_text!,
+  })))
 }
 
 // ── Logging ───────────────────────────────────────────────────────────────────

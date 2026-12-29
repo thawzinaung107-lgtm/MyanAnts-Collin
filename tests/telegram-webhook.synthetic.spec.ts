@@ -26,6 +26,7 @@ type State = {
   fields: Record<string, unknown>
   bookingId: string | null
   conversationState: string
+  updatedAt?: string
   bookingCreates: number
   intent: BookingIntent | null
   failIntentExtraction: boolean
@@ -114,6 +115,7 @@ function makeDeps(state: State): TelegramWebhookDependencies {
       return state.requests
         ? {
             id: 'request-1',
+            updated_at: state.updatedAt,
             ai_reply_count: replyCount,
             conversation_state: state.bookingId ? 'completed' : state.conversationState,
             status: state.bookingId ? 'completed' : 'new',
@@ -132,6 +134,7 @@ function makeDeps(state: State): TelegramWebhookDependencies {
     async updateServiceRequest(_id, updates, expectedReplyCount) {
       if (expectedReplyCount !== undefined && replyCount !== expectedReplyCount) return { stale: true }
       if (typeof updates.ai_reply_count === 'number') replyCount = updates.ai_reply_count
+      if (typeof updates.updated_at === 'string') state.updatedAt = updates.updated_at
       if (typeof updates.collected_fields_json === 'object' && updates.collected_fields_json !== null) {
         state.fields = updates.collected_fields_json as Record<string, unknown>
       }
@@ -192,7 +195,76 @@ function callbackUpdate(updateId: number, data = 'TG_BOOKING_CONFIRM') {
   }
 }
 
+function expectRecovery(state: State) {
+  const buttons = state.replyMarkups.at(-1)?.inline_keyboard.flat()
+  expect(buttons).toEqual([
+    { text: '▶️ ဆက်လုပ်မယ်', callback_data: 'BOOKING:RESUME' },
+    { text: '🔄 အစကနေ ပြန်စမယ်', callback_data: 'BOOKING:RESTART' },
+  ])
+  for (const button of buttons ?? []) expect(button.text.length).toBeLessThanOrEqual(20)
+}
+
 test.describe('Telegram webhook synthetic contract', () => {
+  for (const action of ['/start', 'BOOKING:RESTART']) {
+    test(`${action} resets all fields before the next service selection`, async () => {
+      const state = makeState({ ...completeFields, location_source: 'bus_stop', bus_stop_name: 'Old', bus_stop_id: 'old',
+        location_lat: 16.8, location_lng: 96.1, pin_session_id: 'old', pin_expires_at: Date.now() + 5000, service_id: 'std3' })
+      const deps = makeDeps(state)
+      await processTelegramUpdate(callbackUpdate(1, 'TG_BOOKING_EDIT'), deps)
+      await processTelegramUpdate(action === '/start' ? { update_id: 2, message: { chat: { id: 456789 }, text: action } }
+        : callbackUpdate(2, action), deps)
+      expect(state.fields).toEqual({})
+      expect(state.replyMarkups.at(-1)?.inline_keyboard.flat()[0].callback_data).toMatch(/^TG_FIELD\|service\|/)
+      await processTelegramUpdate(callbackUpdate(3, 'TG_FIELD|service|3hr vip'), deps)
+      expect(state.fields).toEqual({ service_type: '3hr vip', awaiting_field: 'ရက်' })
+      expect(state.bookingCreates).toBe(0)
+    })
+  }
+
+  test('greetings and FAQ preserve the draft, Resume restores the confirmation card', async () => {
+    const state = makeState(completeFields)
+    const deps = makeDeps(state)
+    let id = 0
+    for (const text of ['Hi', 'မင်္ဂလာပါရှင်။', 'Do you bring cleaning supplies?']) {
+      await processTelegramUpdate({ update_id: ++id, message: { chat: { id: 456789 }, text } }, deps)
+      expectRecovery(state)
+      expect(state.replies.at(-1)).toContain('Bahan')
+      expect(state.fields).toEqual(completeFields)
+    }
+    expect(state.replies.at(-1)).toMatch(/^synthetic reply/)
+    expect(state.aiReplyCalls).toBe(1)
+    await processTelegramUpdate(callbackUpdate(++id, 'BOOKING:RESUME'), deps)
+    expect(state.replies.at(-1)).toBe('synthetic confirmation')
+    expect(state.bookingCreates).toBe(0)
+  })
+
+  test('expired confirmation cannot be resumed or confirmed from an old button', async () => {
+    for (const action of ['Hi', 'BOOKING:RESUME', 'TG_BOOKING_CONFIRM']) {
+      const state = makeState({ ...completeFields, pin_session_id: 'expired' })
+      state.updatedAt = new Date(Date.now() - 86400001).toISOString()
+      await processTelegramUpdate(action === 'Hi' ? { update_id: 1, message: { chat: { id: 456789 }, text: action } }
+        : callbackUpdate(1, action), makeDeps(state))
+      expect(state.fields).toEqual({})
+      expect(state.replyMarkups[0]?.inline_keyboard.flat().every(b => b.callback_data?.startsWith('TG_FIELD|service|'))).toBe(true)
+      expect(state.bookingCreates).toBe(0)
+    }
+  })
+
+  test('saved address choice accepts recovery without accepting a typed selection; /start clears it', async () => {
+    const fields = { service_type: '3hr standard', date: '2027-01-15', shift: 'morning', awaiting_field: 'address_choice',
+      saved_location: { township: 'Bahan', address: 'Old street', bus_stop: 'Old stop' } }
+    const state = makeState(fields)
+    const deps = makeDeps(state)
+    await processTelegramUpdate({ update_id: 1, message: { chat: { id: 456789 }, text: 'ဟယ်လို' } }, deps)
+    expectRecovery(state)
+    expect(state.fields).toEqual(fields)
+    await processTelegramUpdate(callbackUpdate(2, 'BOOKING:RESUME'), deps)
+    expect(state.replyMarkups.at(-1)?.inline_keyboard.flat().map(b => b.text)).toEqual(['အရင်လိပ်စာ', 'လိပ်စာအသစ်'])
+    await processTelegramUpdate({ update_id: 3, message: { chat: { id: 456789 }, text: '/start' } }, deps)
+    expect(state.fields).toEqual({})
+    expect(state.replies.at(-1)).not.toContain('Old street')
+  })
+
   test('overlapping shift taps show one address prompt and no township follow-up', async () => {
     const state = makeState({
       service_type: '3hr standard', date: '2027-01-15', awaiting_field: 'အချိန်ဆိုင်း',
@@ -371,26 +443,30 @@ test.describe('Telegram webhook synthetic contract', () => {
   })
 
   for (const sideIntent of ['inquiry', 'other'] as const) {
-    test(`${sideIntent} during collection gets an AI answer and the flow continues`, async () => {
+    test(`${sideIntent} during collection gets an AI answer and waits for Resume`, async () => {
       const state = makeState({ service_type: '3hr standard' })
-      state.intent = { intent: sideIntent }
+      state.intent = { intent: sideIntent, date: '2027-01-15', service_type: '8hr vip' }
+      const deps = makeDeps(state)
 
       const result = await processTelegramUpdate(
         { update_id: 987680, message: { chat: { id: 456789 }, text: 'နောက်တစ်ပတ်ထဲ ဘယ်ရက် ရလဲ' } },
-        makeDeps(state),
+        deps,
       )
 
       expect(result.body.status).toBe('ok')
       expect(state.aiReplyCalls).toBe(1)
       expect(state.replies[0]).toContain('synthetic reply')
-      expect(state.replies[0]).toContain('ရက်')
+      expectRecovery(state)
+      expect(state.fields).toEqual({ service_type: '3hr standard' })
+      await processTelegramUpdate(callbackUpdate(987681, 'BOOKING:RESUME'), deps)
+      expect(state.replies[1]).toContain('ရက်')
       expect(state.fields.service_type).toBe('3hr standard')
       expect(state.fields.awaiting_field).toBe('ရက်')
       expect(state.conversationState).toBe('collecting')
     })
   }
 
-  test('inquiry during collection still asks the next field when the AI answer fails', async () => {
+  test('inquiry during collection still offers recovery when the AI answer fails', async () => {
     const state = makeState({ service_type: '3hr standard' })
     state.intent = { intent: 'inquiry' }
     state.failAiReply = true
@@ -401,9 +477,9 @@ test.describe('Telegram webhook synthetic contract', () => {
     )
 
     expect(result.body.status).toBe('ok')
-    expect(state.replies[0]).toContain('ရက်')
+    expectRecovery(state)
     expect(state.replies[0]).not.toContain('synthetic reply')
-    expect(state.fields.awaiting_field).toBe('ရက်')
+    expect(state.fields).toEqual({ service_type: '3hr standard' })
     expect(state.conversationState).toBe('collecting')
     expect(state.errors).toContain('synthetic reply failure')
   })
@@ -426,7 +502,7 @@ test.describe('Telegram webhook synthetic contract', () => {
     expect(state.fields.phone).toBeUndefined()
     expect(state.fields.awaiting_field).toBe('အမည်')
     expect(state.replies[0]).toContain('synthetic reply')
-    expect(state.replies[0]).toContain('အမည်')
+    expectRecovery(state)
     expect(state.bookingCreates).toBe(0)
   })
 
@@ -537,6 +613,9 @@ test.describe('Telegram webhook synthetic contract', () => {
       showPaymentInfo: needsTelegramPayment({ packageId: 'none', addonsTotal: 0 }),
     })
     expect(telegram).not.toContain('MMQR')
+    expect(telegram).toContain('🚏 ကားမှတ်တိုင်: Test stop')
+    expect(buildTelegramConfirmationText({ ...details, serviceName: 'Standard', totalPrice: 50000, shift: 'morning',
+      busStop: '', showPaymentInfo: false })).toContain('📍 မြေပုံ Pin မှတ်သားပြီး')
     expect(messenger.split(PAYMENT_INFO_LINES.join('\n')).length).toBe(2)
     for (const label of ['MMQR', 'KBZ Bank', 'CB Bank', 'AYA Bank', 'ကြိုတင်ငွေချေမှ']) {
       expect(messenger.includes(label), label).toBe(true)
@@ -795,14 +874,14 @@ test.describe('Telegram webhook synthetic contract', () => {
     expect(extractKeywordFields('31 ရက်နေ့ ရလား', { ...options, awaiting: 'shift' })).toEqual({})
   })
 
-  test('a price inquiry without a date still gets a fallback answer and the date prompt', async () => {
+  test('a price inquiry without a date still gets a fallback answer and recovery buttons', async () => {
     const state = makeState({ service_type: '3hr standard', awaiting_field: 'ရက်' })
     state.failIntentExtraction = true
     await processTelegramUpdate(
       { update_id: 987725, message: { chat: { id: 456789 }, text: 'စျေးဘယ်လောက်လဲ' } }, makeDeps(state),
     )
     expect(state.replies[0]).toContain('50,000')
-    expect(state.replies[0]).toContain('ဘယ်ရက် လိုချင်တာလဲရှင်?')
+    expectRecovery(state)
     expect(state.fields.date).toBeUndefined()
     expect(state.fields.awaiting_field).toBe('ရက်')
   })

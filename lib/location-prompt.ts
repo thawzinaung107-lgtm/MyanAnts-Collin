@@ -100,6 +100,6 @@ export function messengerLocationReplies(stops: BusStop[]) {
   const button = (title: string, payload: string) => ({ content_type: 'text' as const, title: formatBusStopQuickReplyLabel(title), payload })
   return [
     ...stops.slice(0, 6).map(stop => button(stop.name_my, `BUSSTOP:${stop.id}`)),
-    button(MAP_PIN_LABEL, 'BUSSTOP:PIN'), button('✍️ ကိုယ်တိုင်ရိုက်မည်', 'BUSSTOP:MANUAL'),
+    button(MAP_PIN_LABEL, 'BUSSTOP:PIN'), button('✍️ ကိုယ်တိုင်ရိုက်', 'BUSSTOP:MANUAL'),
   ]
 }

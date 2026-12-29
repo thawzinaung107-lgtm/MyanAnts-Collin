@@ -67,8 +67,41 @@ function telegram() {
   }
   const chat = { id: 123 }
   return { state, text: (text: string) => send({ message: { chat, text } }),
+    action: (data: string) => send({ callback_query: { from: chat, data, message: { chat } } }),
     tap: (value: string) => send({ callback_query: { from: chat, data: `BUSSTOP:${value}`, message: { chat } } }),
     share: (latitude: number, longitude: number) => send({ message: { chat, location: { latitude, longitude } } }) }
+}
+
+for (const edit of ['ကားမှတ်တိုင်ပြင်ချင်တာပါ', 'BOOKING:EDIT_LOCATION', 'change pin']) {
+  test(`Telegram confirmation edit: ${edit} reopens the local picker, greeting and Resume preserve the address`, async () => {
+    const { state, action, text } = telegram()
+    const old = randomUUID()
+    state.fields = { ...initial, address: '12 Main Street', phone: '09123456789', customer_name: 'Su Su',
+      location_source: 'bus_stop', bus_stop: 'Old', bus_stop_id: 'old', bus_stop_name: 'Old', location_lat: 21.9, location_lng: 96.1, pin_session_id: old }
+    await action('TG_BOOKING_EDIT')
+    expect(state.markup?.inline_keyboard.flat()).toContainEqual({ text: '📍 ကားမှတ်တိုင် / မြေပုံပြင်မည်', callback_data: 'BOOKING:EDIT_LOCATION' })
+    if (edit.startsWith('BOOKING:')) await action(edit)
+    else await text(edit)
+    const checkPicker = () => {
+      expect(state.fields.pin_session_id).toBeTruthy()
+      expect(state.fields.pin_session_id).not.toBe(old)
+      expect(state.markup?.inline_keyboard.flat()).toEqual([
+        { text: stop.name_my, callback_data: `BUSSTOP:${stop.id}` },
+        { text: '📍 မြေပုံ Pin ချမည်', url: `https://booking.example.invalid/map/pin?session=${state.fields.pin_session_id}` },
+        { text: '✍️ ကိုယ်တိုင်ရိုက်ထည့်မည်', callback_data: 'BUSSTOP:MANUAL' },
+      ])
+      expect(state.fields).toMatchObject({ ...initial, address: '12 Main Street', awaiting_field: 'အနီးဆုံးကားမှတ်တိုင်' })
+      for (const key of ['bus_stop', 'bus_stop_id', 'bus_stop_name', 'location_lat', 'location_lng', 'location_source']) expect(state.fields[key]).toBeUndefined()
+    }
+    checkPicker()
+    const before = structuredClone(state.fields)
+    await text('Hi')
+    expect(state.fields).toEqual(before)
+    expect(state.markup?.inline_keyboard.flat().map(b => b.callback_data)).toEqual(['BOOKING:RESUME', 'BOOKING:RESTART'])
+    await action('BOOKING:RESUME')
+    checkPicker()
+    expect(state.calls).toBe(0)
+  })
 }
 
 test('Telegram township prompt, scoped stop callback, stale button and next address question', async () => {

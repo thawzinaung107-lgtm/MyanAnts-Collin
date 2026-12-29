@@ -80,7 +80,7 @@ const REQUIRED_BOOKING_FIELDS: Array<{ key: TelegramBookingFieldKey; label: stri
 ]
 
 function missing(fields: TelegramBookingFields, key: TelegramBookingFieldKey) {
-  if (key === 'bus_stop' && bookingLocation(fields).locationSource === 'pin_drop') return false
+  if (key === 'bus_stop') return !bookingLocation(fields).locationSource
   return !nonEmptyString(fields[key])
 }
 
@@ -140,7 +140,7 @@ export async function loadTelegramProfile(chatId: string): Promise<TelegramProfi
 export async function saveTelegramProfile(chatId: string, customerId: string, fields: TelegramBookingFields) {
   const address = nonEmptyString(fields.address)
   const township = nonEmptyString(fields.township)
-  const bus_stop = nonEmptyString(fields.bus_stop)
+  const bus_stop = bookingLocation(fields).busStopName ?? ''
   const name = nonEmptyString(fields.customer_name)
   const phone = nonEmptyString(fields.phone)
   if (!address || !township || missing(fields, 'bus_stop')) throw new Error('Incomplete booking location')
@@ -268,7 +268,8 @@ export function buildTelegramConfirmationText(input: {
     `👤 ${input.name}`,
     `📋 ${input.serviceName} x ${input.teamSize} ယောက်`,
     `📅 ${formatDateLabel(input.date)} | ${SHIFT_TIMES[input.shift]}`,
-    `📍 လိပ်စာ: ${input.address}, ${input.township}, ${input.busStop}`,
+    `🏠 လိပ်စာ: ${input.address}၊ ${input.township}`,
+    input.busStop ? `🚏 ကားမှတ်တိုင်: ${input.busStop}` : '📍 မြေပုံ Pin မှတ်သားပြီး',
     '───────────',
     `💰 Service: ${input.servicePrice.toLocaleString('en-US')} ks`,
   ]
@@ -290,7 +291,7 @@ export async function prepareTelegramBooking(
   const date = nonEmptyString(fields.date)
   const rawShift = nonEmptyString(fields.shift)
   const township = nonEmptyString(fields.township)
-  const busStop = nonEmptyString(fields.bus_stop)
+  const busStop = bookingLocation(fields).busStopName ?? ''
   const address = nonEmptyString(fields.address)
   const teamSize = Math.max(1, Math.round(numberOrDefault(fields.team_size, 1)))
   const addonPrice = Math.max(0, numberOrDefault(fields.addon_price, 0))
@@ -369,7 +370,7 @@ export async function prepareTelegramBooking(
       date,
       shift,
       township,
-      busStop: busStop || 'မြေပုံ Pin',
+      busStop,
       address,
       servicePrice: priceBreakdown.basePrice,
       totalPrice: priceBreakdown.totalPrice,
