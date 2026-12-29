@@ -19,6 +19,7 @@ import {
   DollarSign,
   Settings,
   MessageSquare,
+  MapPin,
   Send,
   LogOut,
   PanelLeftClose,
@@ -33,6 +34,7 @@ const navItems = [
   { href: '/admin/bookings', label: 'Bookings', icon: CalendarDays },
   { href: '/admin/payment-queue', label: 'Payment Queue', icon: CreditCard },
   { href: '/admin/customers', label: 'Customers', icon: UserRound },
+  { href: '/admin/bus-stops', label: 'Bus Stops', icon: MapPin },
   { href: '/admin/packages', label: 'Packages', icon: Package },
 ]
 
