@@ -2,7 +2,7 @@ import { fetchPricingData, getPricingSettings } from '@/lib/booking-engine'
 import { choosePayment, paymentKeyboardFromDb, receiveSlip, type SlipMessage } from '@/lib/telegram-payment'
 import { timingSafeEqual } from 'node:crypto'
 import { extractBookingIntentFromHistory, chat, buildMessengerSystemPrompt, type BookingIntent, type ChatMessage } from '@/lib/claude'
-import { answerCallbackQuery, sendChatAction, sendMessage, type TelegramInlineKeyboardMarkup } from '@/lib/telegram'
+import { answerCallbackQuery, sendChatAction, sendMessage, type TelegramInlineKeyboardMarkup, type TelegramReplyMarkup } from '@/lib/telegram'
 import {
   createTelegramBooking,
   formatDateLabel,
@@ -83,7 +83,7 @@ export interface TelegramUpdate {
   update_id?: number
   message?: SlipMessage & {
     message_id?: number
-    chat?: { id?: number | string }
+    chat?: { id?: number | string; type?: string }
     text?: string
     location?: { latitude: number; longitude: number }
     date?: number
@@ -94,7 +94,7 @@ export interface TelegramUpdate {
     from?: { id?: number | string }
     message?: {
       message_id?: number
-      chat?: { id?: number | string }
+      chat?: { id?: number | string; type?: string }
       date?: number
     }
   }
@@ -141,7 +141,7 @@ export interface TelegramWebhookDependencies {
   claimBookingConfirmation: (id: string, expectedReplyCount?: number) => Promise<boolean>
   extractIntent: (history: ChatMessage[], text: string) => Promise<BookingIntent | null>
   generateReply: (history: ChatMessage[], text: string) => Promise<string>
-  sendReply: (chatId: string, text: string, replyMarkup?: TelegramInlineKeyboardMarkup) => Promise<void>
+  sendReply: (chatId: string, text: string, replyMarkup?: TelegramReplyMarkup) => Promise<void>
   /** Optional: show "typing…" before the reply. A failure here never blocks the reply. */
   sendChatAction?: (chatId: string) => Promise<void>
   answerCallbackQuery?: (callbackQueryId: string, text?: string) => Promise<void>
@@ -156,6 +156,7 @@ export interface TelegramWebhookDependencies {
 
 interface CallbackResult {
   text: string
+  removeLocationKeyboard?: boolean
   markup?: TelegramInlineKeyboardMarkup
   relatedBookingId?: string
   requestFinalized?: boolean
@@ -735,7 +736,8 @@ async function handleTelegramCallback(
       if (!stop?.is_active || stop?.township !== township || stop?.branch !== branch) return { text: STALE_CHOICE }
       setLocation(fields, { source: 'bus_stop', stop })
     }
-    return continueTelegramLocation(serviceRequest, chatId, fields, deps)
+    const next = await continueTelegramLocation(serviceRequest, chatId, fields, deps)
+    return { ...next, removeLocationKeyboard: true }
   }
 
   if (selected) {
@@ -866,6 +868,29 @@ export async function continueTelegramLocation(serviceRequest: TelegramServiceRe
   return { text: result.text, markup: result.markup }
 }
 
+// Telegram permits one markup per message. Keep inline actions on the main reply,
+// even when a client cannot display the optional native location keyboard.
+export async function sendLocationReply(deps: TelegramWebhookDependencies, chatId: string, text: string,
+  markup: TelegramInlineKeyboardMarkup | undefined, removeKeyboard: boolean, privateChat = true) {
+  const picker = markup?.inline_keyboard.some(row => row.some(button => button.callback_data === 'BUSSTOP:MANUAL'))
+  const remove = privateChat && removeKeyboard && !picker
+  if (privateChat && (picker || (remove && markup))) {
+    const keyboard: TelegramReplyMarkup = picker ? {
+      keyboard: [[{ text: '📍 လက်ရှိတည်နေရာ ပို့မည်', request_location: true }]],
+      resize_keyboard: true, one_time_keyboard: true,
+    } : { remove_keyboard: true }
+    const notice = picker ? 'ဝန်ဆောင်မှုယူမယ့်နေရာမှာ ရှိနေရင် အောက်က ခလုတ်နဲ့ လက်ရှိတည်နေရာလေး ပို့နိုင်ပါတယ်ရှင်။'
+      : text.startsWith(LOCATION_ACK) ? LOCATION_ACK : 'အောက်က ခလုတ်တွေထဲက ရွေးပေးပါရှင်။'
+    try {
+      await deps.sendReply(chatId, notice, keyboard)
+      if (!picker && text.startsWith(LOCATION_ACK)) text = text.slice(LOCATION_ACK.length).trimStart() || LOCATION_ACK
+    } catch {
+      await safeLogError(deps, 'Could not update location keyboard', { stage: 'location_keyboard', chat_id: chatId })
+    }
+  }
+  await deps.sendReply(chatId, text, markup ?? (remove ? { remove_keyboard: true } : undefined))
+}
+
 // ── Update processing ─────────────────────────────────────────────────────────
 
 export async function processTelegramUpdate(
@@ -971,6 +996,9 @@ export async function processTelegramUpdate(
   if (serviceRequest.is_bot_paused) return { status: 200, body: { status: 'paused' } }
 
   const start = isStartCommand(message?.text ?? '')
+  const hadLocationPicker = Boolean(serviceRequest.collected_fields_json?.pin_session_id || serviceRequest.collected_fields_json?.awaiting_location_manual)
+  const privateChat = (callback?.message?.chat?.type ?? message?.chat?.type ?? 'private') === 'private' && !chatId.startsWith('-')
+  let removeLocationKeyboard = Boolean(message?.location)
   const active = isActiveBookingRequest(serviceRequest)
   const expired = active && expiredDraft(serviceRequest.updated_at) && (!isNonText || !!message?.location) &&
     !callback?.data?.startsWith('TG_PAY|') && (!callback || String(callback.from?.id) === chatId)
@@ -1011,6 +1039,7 @@ export async function processTelegramUpdate(
         : await handleTelegramCallback(callback, chatId, serviceRequest, deps, selected)
       reply = callbackResult.text
       replyMarkup = callbackResult.markup
+      removeLocationKeyboard = Boolean(callbackResult.removeLocationKeyboard)
       relatedBookingId = callbackResult.relatedBookingId ?? null
     } else {
       const messageText = message?.text ?? ''
@@ -1063,6 +1092,7 @@ export async function processTelegramUpdate(
         const result = await continueTelegramLocation(serviceRequest, chatId, fields, deps)
         reply = result.text
         replyMarkup = result.markup
+        removeLocationKeyboard = true
       } else if (textAction) {
         const callbackResult = await handleTelegramCallback({
           id: undefined,
@@ -1181,6 +1211,7 @@ export async function processTelegramUpdate(
           if (!result.persisted) {
             await persistCollectedFields(serviceRequest, result.fields, intent, deps, context)
           }
+          if (hadLocationPicker && result.fields.location_source) removeLocationKeyboard = true
         }
       }
       if (greeting) reply = withPrefix(greeting, reply.replace(/^မင်္ဂလာပါရှင်!?\s*/, ''))
@@ -1195,7 +1226,7 @@ export async function processTelegramUpdate(
   }
 
   try {
-    await deps.sendReply(chatId, reply, replyMarkup)
+    await sendLocationReply(deps, chatId, reply, replyMarkup, removeLocationKeyboard, privateChat)
   } catch (error) {
     await safeLogError(deps, errorMessage(error), {
       stage: 'telegram_send_message',

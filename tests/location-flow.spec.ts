@@ -4,7 +4,8 @@ import { mock } from 'node:test'
 import { NextRequest } from 'next/server'
 import type { BusStop } from '@/lib/bus-stops'
 import type { TelegramUpdate, TelegramWebhookDependencies } from '@/lib/telegram-webhook'
-import type { TelegramInlineKeyboardMarkup } from '@/lib/telegram'
+import type { TelegramInlineKeyboardMarkup, TelegramReplyMarkup } from '@/lib/telegram'
+import { validMyanmarCoordinates } from '@/lib/location-coordinates'
 import { bookingArea, bookingLocation, messengerLocationReplies } from '@/lib/location-prompt'
 import { bookingDirections } from '@/lib/osm-directions'
 
@@ -22,6 +23,7 @@ const originalFetch = global.fetch
 global.fetch = (input, init) => global.fetch(input, init)
 const { POST } = require('../app/api/location/pin-confirm/route') as typeof import('../app/api/location/pin-confirm/route')
 const { GET } = require('../app/api/location/nearby/route') as typeof import('../app/api/location/nearby/route')
+const { GET: search } = require('../app/api/location/search/route') as typeof import('../app/api/location/search/route')
 const { processTelegramUpdate } = require('../lib/telegram-webhook') as typeof import('../lib/telegram-webhook')
 const { createBooking } = require('../lib/booking-engine') as typeof import('../lib/booking-engine')
 global.fetch = originalFetch
@@ -33,6 +35,44 @@ const initial = { service_type: '3hr standard', date: '2027-01-15', shift: 'morn
 type Fields = Record<string, unknown>
 
 test.afterEach(() => mock.restoreAll())
+
+test('Myanmar GPS guard accepts Yangon, Mandalay and inclusive edges but rejects VPN locations', () => {
+  for (const [lat, lng] of [[16.82, 96.13], [21.96, 96.09], [9.5, 92], [28.6, 101.3]]) {
+    expect(validMyanmarCoordinates(lat, lng)).toBe(true)
+  }
+  for (const [lat, lng] of [[1.35, 103.82], [37.77, -122.42], [16, 91.99], [16, 101.31], [9.49, 96], [28.61, 96], [NaN, 96]]) {
+    expect(validMyanmarCoordinates(lat, lng)).toBe(false)
+  }
+})
+
+test('stop search ranks local matches first, then branch hubs, and caps results at eight', async () => {
+  const filters: URLSearchParams[] = []
+  mock.method(global, 'fetch', async (input: RequestInfo | URL) => {
+    const params = new URL(input instanceof Request ? input.url : String(input)).searchParams
+    filters.push(params)
+    const local = params.get('township') === 'eq.Kamayut'
+    const count = local ? 2 : Number(params.get('limit'))
+    return Response.json(Array.from({ length: count }, (_, i) => ({ id: `${local ? 'local' : 'hub'}-${i}` })))
+  })
+  const get = (params: string) => search(new NextRequest(`http://localhost/api/location/search?${params}`))
+  expect((await get('branch=invalid&q=market')).status).toBe(400)
+  expect((await get('branch=yangon&q=%20')).status).toBe(400)
+  expect(filters).toHaveLength(0)
+  const { stops } = await (await get('branch=yangon&q=HleDan&township=Kamayut')).json()
+  expect(stops.map((s: { id: string }) => s.id)).toEqual(['local-0', 'local-1', 'hub-0', 'hub-1', 'hub-2', 'hub-3', 'hub-4', 'hub-5'])
+  expect(filters.map(p => p.get('township'))).toEqual(['eq.Kamayut', 'neq.Kamayut'])
+  expect(filters.map(p => p.get('limit'))).toEqual(['8', '6'])
+  for (const params of filters) {
+    expect(Object.fromEntries(params)).toMatchObject({ branch: 'eq.yangon', is_active: 'eq.true',
+      select: 'id,name_my,name_en,township,lat,lng,source', order: 'route_count.desc,id.asc',
+      or: '(name_my.ilike."%HleDan%",name_en.ilike."%HleDan%")' })
+  }
+  await get('branch=mandalay&q=ဈေး')
+  expect(filters).toHaveLength(3)
+  expect(filters[2].has('township')).toBe(false)
+  expect(filters[2].get('branch')).toBe('eq.mandalay')
+  expect(filters[2].get('or')).toContain('ဈေး')
+})
 
 test('Messenger labels fit 20 UTF-16 units and leave room for both location choices', () => {
   const options = messengerLocationReplies([stop, { ...stop, name_my: '🚏'.repeat(15) },
@@ -46,7 +86,7 @@ test('Messenger labels fit 20 UTF-16 units and leave room for both location choi
 
 function telegram() {
   const state = { fields: { ...initial, township: undefined } as Fields, replies: [] as string[],
-    markup: undefined as TelegramInlineKeyboardMarkup | undefined, calls: 0, errors: [] as string[] }
+    markup: undefined as TelegramInlineKeyboardMarkup | undefined, keyboards: [] as (TelegramReplyMarkup | undefined)[], calls: 0, errors: [] as string[] }
   let id = 0
   const deps: TelegramWebhookDependencies = {
     findExternalMessage: async () => false, insertExternalMessage: async () => ({}), logMessage: async () => ({}),
@@ -56,7 +96,11 @@ function telegram() {
     claimBookingConfirmation: async () => false,
     extractIntent: async () => { state.calls++; return { intent: 'booking', township: initial.township } },
     generateReply: async () => { throw Error('Unexpected AI call') },
-    sendReply: async (_, text, markup) => { state.replies.push(text); state.markup = markup },
+    sendReply: async (_, text, markup) => {
+      state.replies.push(text)
+      state.keyboards.push(markup)
+      state.markup = markup && 'inline_keyboard' in markup ? markup : undefined
+    },
     logError: async message => { state.errors.push(message) },
     featuredStops: async (branch, township, limit) => branch === stop.branch && township === stop.township && limit === 6 ? [stop] : [],
     findStop: async (key, branch, township) => key === stop.id && branch === stop.branch && township === stop.township ? stop : null,
@@ -83,6 +127,7 @@ for (const edit of ['ကားမှတ်တိုင်ပြင်ချင�
     if (edit.startsWith('BOOKING:')) await action(edit)
     else await text(edit)
     const checkPicker = () => {
+      expect(state.keyboards.at(-2)).toMatchObject({ keyboard: [[{ request_location: true }]] })
       expect(state.fields.pin_session_id).toBeTruthy()
       expect(state.fields.pin_session_id).not.toBe(old)
       expect(state.markup?.inline_keyboard.flat()).toEqual([
@@ -114,6 +159,7 @@ test('Telegram township prompt, scoped stop callback, stale button and next addr
   await tap(randomUUID())
   expect(state.fields.location_source).toBeUndefined()
   await tap(stop.id)
+  expect(state.keyboards.at(-1)).toEqual({ remove_keyboard: true })
   await tap('MANUAL')
   expect(state.fields).toMatchObject({ bus_stop_id: stop.id, bus_stop_name: stop.name_my, location_lat: stop.lat,
     location_lng: stop.lng, location_source: 'bus_stop', awaiting_field: 'လိပ်စာ' })
@@ -124,9 +170,13 @@ test('Telegram township prompt, scoped stop callback, stale button and next addr
 test('Telegram native coordinates bypass AI, reject invalid pins and work without a stop', async () => {
   const { state, text, share } = telegram()
   await text(initial.township)
+  expect(state.keyboards.at(-2)).toEqual({ keyboard: [[{ text: '📍 လက်ရှိတည်နေရာ ပို့မည်', request_location: true }]],
+    resize_keyboard: true, one_time_keyboard: true })
+  expect(state.markup?.inline_keyboard.flat().some(button => button.url?.includes('/map/pin'))).toBe(true)
   await share(0, 0)
   expect(state.fields.pin_session_id).toBeTruthy()
   await share(21.87, 96.11)
+  expect(state.keyboards.at(-1)).toEqual({ remove_keyboard: true })
   expect(state.fields).toMatchObject({ location_lat: 21.87, location_lng: 96.11, location_source: 'pin_drop', awaiting_field: 'လိပ်စာ' })
   expect(state.fields.pin_session_id).toBeUndefined()
   expect(state.calls).toBe(1)
@@ -209,6 +259,7 @@ for (const channel of ['messenger', 'telegram']) test(`${channel} pin-confirm co
   expect((await post({})).status).toBe(409)
   expect(writes).toHaveLength(1)
   expect(sent).toHaveLength(1)
+  if (channel === 'telegram') expect(sent[0].reply_markup).toEqual({ remove_keyboard: true })
   expect(JSON.stringify(sent)).toContain('လိပ်စာ')
 })
 

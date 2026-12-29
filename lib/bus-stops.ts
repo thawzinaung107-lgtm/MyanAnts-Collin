@@ -27,14 +27,25 @@ export async function getFeaturedBusStopsByTownship(branch: Branch, township: st
   return (fallback.data ?? []) as BusStop[]
 }
 
-export async function searchBusStops(branch: Branch, township: string, query: string, limit = 10): Promise<BusStop[]> {
+export type SearchStop = Pick<BusStop, 'id' | 'name_my' | 'name_en' | 'township' | 'lat' | 'lng' | 'source'>
+
+export async function searchBusStops(branch: Branch, township: string, query: string): Promise<SearchStop[]> {
   const { supabaseRead } = await import('@/lib/supabase')
-  // Escape PostgREST filter syntax and LIKE metacharacters; search literal text.
-  const term = query.trim().replace(/[\\%_]/g, '\\$&').replace(/[(),.\"]/g, ' ')
+  // Quote PostgREST values so punctuation in stop names cannot add predicates.
+  const term = query.replace(/\*/g, ' ').trim().replace(/[\\%_]/g, '\\$&').replace(/[\\"]/g, '\\$&')
   if (!term) return []
-  const { data, error } = await supabaseRead.from('bus_stops').select('*').eq('branch', branch).eq('township', township).eq('is_active', true).or(`name_my.ilike.%${term}%,name_en.ilike.%${term}%`).order('sort_order').order('id').limit(limit)
-  if (error) throw new Error(error.message)
-  return (data ?? []) as BusStop[]
+  const results: SearchStop[] = []
+  // Limit each group in SQL, so a busy hub elsewhere cannot crowd out a local match.
+  for (const local of township ? [true, false] : [false]) {
+    let stops = supabaseRead.from('bus_stops').select('id,name_my,name_en,township,lat,lng,source')
+      .eq('branch', branch).eq('is_active', true).or(`name_my.ilike."%${term}%",name_en.ilike."%${term}%"`)
+    if (township) stops = local ? stops.eq('township', township) : stops.neq('township', township)
+    const { data, error } = await stops.order('route_count', { ascending: false }).order('id').limit(8 - results.length)
+    if (error) throw new Error(error.message)
+    results.push(...(data ?? []) as SearchStop[])
+    if (results.length === 8) break
+  }
+  return results
 }
 
 export async function getBusStopById(id: string, branch: Branch, township: string): Promise<BusStop | null> {

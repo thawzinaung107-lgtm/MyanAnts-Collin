@@ -33,10 +33,7 @@ export function mapPinUrl(sessionId: string) {
   return url.href
 }
 
-export function validMyanmarCoordinates(lat: unknown, lng: unknown) {
-  return typeof lat === 'number' && typeof lng === 'number' && Number.isFinite(lat) && Number.isFinite(lng)
-    && lat >= 9.5 && lat <= 28.6 && lng >= 92.1 && lng <= 101.3
-}
+export { validMyanmarCoordinates } from '@/lib/location-coordinates'
 
 export function clearLocation(fields: Fields) {
   for (const key of ['pin_session_id', 'pin_expires_at', 'awaiting_location_manual', 'awaiting_street_address', 'bus_stop', 'bus_stop_id',

@@ -7,6 +7,11 @@ type UrlButton = { text: string; url: string; callback_data?: never }
 
 export type TelegramCallbackKeyboard = { inline_keyboard: TelegramInlineKeyboardButton[][] }
 export type TelegramInlineKeyboardMarkup = { inline_keyboard: (TelegramInlineKeyboardButton | UrlButton)[][] }
+export type TelegramReplyMarkup = TelegramInlineKeyboardMarkup | {
+  keyboard: { text: string; request_location: true }[][]
+  resize_keyboard: true
+  one_time_keyboard: true
+} | { remove_keyboard: true }
 
 export interface TelegramSendMessageResponse {
   ok: boolean
@@ -79,7 +84,7 @@ export async function downloadTelegramImage(fileId: string, limit: number): Prom
 export async function sendMessage(
   chatId: string,
   text: string,
-  replyMarkup?: TelegramInlineKeyboardMarkup,
+  replyMarkup?: TelegramReplyMarkup,
   signal?: AbortSignal,
 ): Promise<void> {
   const body: Record<string, unknown> = { chat_id: chatId, text }

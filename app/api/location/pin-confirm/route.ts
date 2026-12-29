@@ -3,7 +3,7 @@ import { nearestBusStop } from '@/lib/bus-stops'
 import { ADDRESS_PROMPT, LOCATION_ACK, setLocation, validMyanmarCoordinates } from '@/lib/location-prompt'
 import { consumeLocationSession, findLocationSession, uuidPattern } from '@/lib/location-session'
 import { sendText, sendTextWithQuickReplies } from '@/lib/messenger'
-import { continueTelegramLocation, createSupabaseDependencies } from '@/lib/telegram-webhook'
+import { continueTelegramLocation, createSupabaseDependencies, sendLocationReply } from '@/lib/telegram-webhook'
 
 export const dynamic = 'force-dynamic'
 
@@ -35,7 +35,7 @@ export async function POST(request: NextRequest) {
       const next = await continueTelegramLocation({ id: session.id, ai_reply_count: session.count,
         collected_fields_json: session.fields }, session.recipient, fields, deps)
       if (!saved) return expired()
-      await deps.sendReply(session.recipient, next.text, next.markup)
+      await sendLocationReply(deps, session.recipient, next.text, next.markup, true)
     } else {
       if (!fields.address) fields.awaiting_street_address = true
       saved = await consumeLocationSession(session, sessionId, fields)

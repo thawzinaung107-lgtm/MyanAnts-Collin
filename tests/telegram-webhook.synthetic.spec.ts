@@ -159,7 +159,7 @@ function makeDeps(state: State): TelegramWebhookDependencies {
     },
     async sendReply(_chatId, text, replyMarkup) {
       state.replies.push(text)
-      state.replyMarkups.push(replyMarkup)
+      state.replyMarkups.push(replyMarkup && 'inline_keyboard' in replyMarkup ? replyMarkup : undefined)
     },
     async sendChatAction() {
       state.typingCalls += 1
@@ -321,7 +321,9 @@ test.describe('Telegram webhook synthetic contract', () => {
         await tap('TG_PHONE|old|other-request')
         await tap('TG_ADDR|old|request-1')
         await tap('TG_BOOKING_CONFIRM')
-        expect(state.replies).toHaveLength(8)
+        // Two location prompts each have a native keyboard, then an acknowledgement
+        // removes it before the saved-phone inline buttons.
+        expect(state.replies).toHaveLength(11)
         expect(state.bookingCreates).toBe(0)
         const phoneChoice = buttons?.[phone === 'old' ? 0 : 1]?.callback_data
         if (!phoneChoice) throw new Error('Expected a phone callback button')
